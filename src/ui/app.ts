@@ -12,7 +12,7 @@ import { BENCH_FORMATS, BenchFormatId } from 'brutalbench/formats';
 import { copyTextToClipboard, downloadTextFile } from 'brutalbench/io';
 import { BENCH_PALETTES, BenchPaletteId } from 'brutalbench/palettes';
 import { bindStudioShortcuts } from 'brutalbench/shortcuts';
-import { createBenchSwitcher } from 'brutalbench/switcher';
+import { mountBrandSwitcher } from 'brutalbench/switcher';
 import { getBenchTheme, initBenchTheme, setBenchTheme } from 'brutalbench/theme';
 import { attachDropzoneScrim, showBenchToast } from 'brutalbench/toast';
 import { createViewportController, ViewportController } from 'brutalbench/viewport';
@@ -235,7 +235,8 @@ export class BricoleurStudio {
   private doc: CoverDocument;
   private sessionId = createBenchId('bric');
   private selection: SelectionRef | null = { kind: 'clipping', id: 'clip-initial-1' };
-  private drawerOpen = true;
+  private stripMode: 'collapsed' | 'strip' | 'expanded' = 'strip';
+  private dropTarget: 'cover' | 'bench' = 'cover';
   private drawerTab: DrawerTab = 'archive';
   private archiveSource: ArchiveSourceMode = 'curated';
   private activePackId = 'all';
@@ -259,8 +260,7 @@ export class BricoleurStudio {
   private viewport!: ViewportController;
 
   // Cached DOM refs
-  private workspaceEl!: HTMLElement;
-  private drawerBodyEl!: HTMLElement;
+  private proofStripEl!: HTMLElement;
   private stageEl!: HTMLElement;
   private artboardSurfaceEl!: HTMLElement;
   private artboardSvgHostEl!: HTMLElement;
@@ -307,11 +307,10 @@ export class BricoleurStudio {
     this.root.innerHTML = `
       <div class="studio">
         <header class="topbar">
-          <div class="brand">
+          <div class="brand" id="brand-launcher">
             ${BRICOLEUR_MARK_SVG}
             ${BRICOLEUR_WORDMARK_SVG}
           </div>
-          <div id="bench-switcher-slot"></div>
           <nav class="mode-tabs" id="layout-tabs">
             ${LAYOUT_ARCHETYPES.map(
               (l) => `
@@ -333,19 +332,9 @@ export class BricoleurStudio {
         </header>
 
         <main class="workspace" id="workspace">
-          <aside class="plate-drawer" id="plate-drawer">
-            <div class="drawer-tabs">
-              <button class="drawer-tab active" data-drawer-tab="archive">ARCHIVE</button>
-              <button class="drawer-tab" data-drawer-tab="procedural">PROCEDURAL</button>
-              <button class="drawer-tab" data-drawer-tab="bench">BENCH</button>
-            </div>
-            <div class="drawer-body" id="drawer-body"></div>
-          </aside>
-
           <section class="stage-column">
             <div class="stage-toolbar">
               <div class="stage-toolbar-left">
-                <button class="tool-btn active" id="btn-toggle-drawer" title="Toggle Plate Drawer (A)">PLATES [A]</button>
                 <button class="tool-btn" id="btn-resnap" title="Re-snap typography & primary plate to active layout">RE-SNAP</button>
                 <button class="tool-btn" id="btn-add-text" title="Add extra text block">+ TEXT</button>
                 <button class="tool-btn" id="btn-load-json" title="Open saved .bricoleur.json project">LOAD ↑</button>
@@ -371,9 +360,11 @@ export class BricoleurStudio {
               </div>
             </div>
 
+            <section class="proof-strip" id="proof-strip" aria-label="Pull-up Proof Drawer"></section>
+
             <footer class="hud-bar">
               <div>FORMAT <strong id="hud-dim">880×1100</strong> · PLATES <strong id="hud-count">1</strong></div>
-              <div>FINISH <strong id="hud-finish">COPIER 82</strong> · DRAG ELEMENTS OR PASTE IMAGE (CTRL+V)</div>
+              <div>FINISH <strong id="hud-finish">COPIER 82</strong> · PARK CUTOUTS ON DOTTED BENCH OR PASTE (CTRL+V)</div>
             </footer>
           </section>
 
@@ -429,13 +420,12 @@ export class BricoleurStudio {
       </div>
     `;
 
-    const switcherSlot = this.root.querySelector<HTMLElement>('#bench-switcher-slot');
-    if (switcherSlot) {
-      switcherSlot.replaceWith(createBenchSwitcher({ currentApp: 'bricoleur' }));
+    const brandEl = this.root.querySelector<HTMLElement>('#brand-launcher');
+    if (brandEl) {
+      mountBrandSwitcher(brandEl, { currentApp: 'bricoleur' });
     }
 
-    this.workspaceEl = this.q('#workspace');
-    this.drawerBodyEl = this.q('#drawer-body');
+    this.proofStripEl = this.q('#proof-strip');
     this.stageEl = this.q('#viewport');
     this.artboardSurfaceEl = this.q('#artboard-surface');
     this.artboardSvgHostEl = this.q('#artboard-svg-host');
@@ -489,22 +479,7 @@ export class BricoleurStudio {
       });
     });
 
-    // Left drawer tabs
-    this.root.querySelectorAll<HTMLButtonElement>('.drawer-tab').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        this.drawerTab = btn.dataset.drawerTab as DrawerTab;
-        this.root.querySelectorAll<HTMLButtonElement>('.drawer-tab').forEach((b) => {
-          b.classList.toggle('active', b.dataset.drawerTab === this.drawerTab);
-        });
-        if (this.drawerTab === 'bench') {
-          void this.refreshBenchAssets();
-        }
-        this.renderDrawer();
-      });
-    });
-
     // Stage toolbar actions
-    this.q('#btn-toggle-drawer').addEventListener('click', () => this.toggleDrawer());
     this.q('#btn-resnap').addEventListener('click', () => {
       applyLayoutArchetype(this.doc, this.doc.layoutId, true);
       this.renderInspector();
@@ -653,12 +628,16 @@ export class BricoleurStudio {
 
     // Typing-safe studio shortcuts via brutalbench/shortcuts
     bindStudioShortcuts((ev) => {
+      if (ev.key === 'Escape' && this.stripMode === 'expanded') {
+        this.setStripMode('strip');
+        return;
+      }
       if (ev.key >= '1' && ev.key <= '5') {
         const idx = Number(ev.key) - 1;
         const layout = LAYOUT_ARCHETYPES[idx];
         if (layout) this.switchLayout(layout.id, false);
       } else if (ev.key === 'a' || ev.key === 'A') {
-        this.toggleDrawer();
+        this.setStripMode(this.stripMode === 'expanded' ? 'strip' : 'expanded');
       } else if (ev.key === 'g' || ev.key === 'G') {
         this.doc.showGridRules = !this.doc.showGridRules;
         this.q('#btn-grid-rules').classList.toggle('active', this.doc.showGridRules);
@@ -681,11 +660,18 @@ export class BricoleurStudio {
     window.addEventListener('resize', () => this.viewport.fit());
   }
 
-  private toggleDrawer(): void {
-    this.drawerOpen = !this.drawerOpen;
-    this.workspaceEl.classList.toggle('drawer-closed', !this.drawerOpen);
-    this.q('#btn-toggle-drawer').classList.toggle('active', this.drawerOpen);
-    requestAnimationFrame(() => this.viewport.fit());
+  private setStripMode(mode: 'collapsed' | 'strip' | 'expanded'): void {
+    const prev = this.stripMode;
+    this.stripMode = mode;
+    this.proofStripEl.classList.toggle('collapsed', mode === 'collapsed');
+    this.proofStripEl.classList.toggle('expanded', mode === 'expanded');
+    if (mode !== 'collapsed' && this.drawerTab === 'bench') {
+      void this.refreshBenchAssets();
+    }
+    this.renderDrawer();
+    if (prev === 'collapsed' || mode === 'collapsed') {
+      requestAnimationFrame(() => this.viewport.fit());
+    }
   }
 
   private switchLayout(layoutId: LayoutArchetypeId, forceSnapAll: boolean): void {
@@ -756,6 +742,19 @@ export class BricoleurStudio {
   }
 
   private getNextClippingSlot(): { x: number; y: number; w: number; h: number } {
+    if (this.dropTarget === 'bench') {
+      const benchCount = this.doc.clippings.filter(
+        (c) => c.x + c.w <= 0.02 || c.x >= 0.98
+      ).length;
+      const side = benchCount % 2 === 0 ? -0.46 : 1.08;
+      const row = Math.floor(benchCount / 2) % 3;
+      return {
+        x: side,
+        y: 0.06 + row * 0.31,
+        w: 0.38,
+        h: 0.28,
+      };
+    }
     if (this.doc.clippings.length === 0) {
       const { width, height } = getDocDimensions(this.doc);
       const geom = buildLayoutGeometry(this.doc, width, height, resolveCoverColors(this.doc));
@@ -880,82 +879,182 @@ export class BricoleurStudio {
     this.scheduleRender();
   }
 
-  /* ==================== LEFT PLATE DRAWER ==================== */
+  /* ==================== BOTTOM PROOF STRIP & CONTACT SHEET ==================== */
 
-  private renderDrawer(): void {
-    if (this.drawerTab === 'archive') {
-      this.renderArchiveDrawer();
-    } else if (this.drawerTab === 'procedural') {
-      this.renderProceduralDrawer();
-    } else {
-      this.renderBenchDrawer();
-    }
+  private getVisibleArchivePlates(): ArchivePlateResult[] {
+    return this.archiveSource === 'curated'
+      ? CURATED_PLATES.filter((p) => this.activePackId === 'all' || p.pack === this.activePackId)
+      : this.archiveResults;
   }
 
-  private renderArchiveDrawer(): void {
-    const visiblePlates =
-      this.archiveSource === 'curated'
-        ? CURATED_PLATES.filter((p) => this.activePackId === 'all' || p.pack === this.activePackId)
-        : this.archiveResults;
+  private renderDrawer(): void {
+    const colors = resolveCoverColors(this.doc);
+    const visiblePlates = this.getVisibleArchivePlates();
+    const isExpanded = this.stripMode === 'expanded';
+    const isCollapsed = this.stripMode === 'collapsed';
 
-    this.drawerBodyEl.innerHTML = `
-      <div class="chip-row">
-        <button class="chip-btn${this.archiveSource === 'curated' ? ' active' : ''}" data-src="curated">CURATED</button>
-        <button class="chip-btn${this.archiveSource === 'aic' ? ' active' : ''}" data-src="aic">AIC PRINTS</button>
-        <button class="chip-btn${this.archiveSource === 'wikimedia' ? ' active' : ''}" data-src="wikimedia">WIKIMEDIA</button>
-      </div>
-
-      ${
-        this.archiveSource === 'curated'
-          ? `<div class="chip-row">
-              <button class="chip-btn${this.activePackId === 'all' ? ' active' : ''}" data-pack="all">ALL</button>
-              ${CURATED_PACKS.map(
-                (p) =>
-                  `<button class="chip-btn${this.activePackId === p.id ? ' active' : ''}" data-pack="${p.id}">${p.label.split(' ')[0]}</button>`
-              ).join('')}
-            </div>`
-          : `<form class="search-row" id="archive-search-form">
-              <input class="field-input" id="archive-q" type="text" placeholder="woodcut, diagram, skull, architecture..." value="${escapeAttr(this.archiveQuery)}" />
-              <button class="tool-btn signal" type="submit">GO</button>
-            </form>`
-      }
-
-      ${this.archiveLoading ? `<div class="drawer-note">SEARCHING PUBLIC DOMAIN ARCHIVE...</div>` : ''}
-      ${this.archiveError ? `<div class="drawer-note">${escapeHtml(this.archiveError)}</div>` : ''}
-
-      <div class="plate-grid" id="archive-grid">
-        ${visiblePlates
-          .map(
-            (p, idx) => `
-          <button type="button" class="plate-card" data-plate-idx="${idx}" title="${escapeAttr(`${p.title} — ${p.creator} (${p.license})`)}">
-            <div class="plate-thumb"><img src="${escapeAttr(p.thumbUrl)}" alt="${escapeAttr(p.title)}" loading="lazy" crossorigin="anonymous"/></div>
-            <div class="plate-card-meta">
-              <div class="plate-card-title">${escapeHtml(p.title)}</div>
-              <div class="plate-card-sub">${escapeHtml(p.creator)}</div>
+    let railHtml = '';
+    if (this.drawerTab === 'archive') {
+      railHtml = visiblePlates
+        .map(
+          (p, idx) => `
+          <button type="button" class="proof-thumb-card" data-strip-plate="${idx}" title="${escapeAttr(`${p.title} — ${p.creator} (${p.license})`)}">
+            <div class="proof-thumb-media"><img src="${escapeAttr(p.thumbUrl)}" alt="${escapeAttr(p.title)}" loading="lazy" crossorigin="anonymous"/></div>
+            <div class="proof-thumb-meta">
+              <div class="proof-thumb-title">${escapeHtml(p.title)}</div>
+              <div class="proof-thumb-sub">${escapeHtml(p.creator)}</div>
             </div>
+          </button>`
+        )
+        .join('');
+    } else if (this.drawerTab === 'procedural') {
+      railHtml = PROCEDURAL_PLATES.map((p) => {
+        const thumbSvg = buildProceduralPlateSvg({
+          generatorId: p.id,
+          seed: p.defaultSeed,
+          width: isExpanded ? 240 : 140,
+          height: isExpanded ? 300 : 160,
+          complexity: p.defaultComplexity,
+          density: p.defaultDensity,
+          strokeWeight: p.defaultStrokeWeight,
+          primaryInk: colors.ink,
+          spotInk: colors.spot,
+          paper: colors.paper,
+        });
+        return `
+          <button type="button" class="proof-thumb-card" data-strip-proc="${p.id}" title="${escapeAttr(p.tagline)}">
+            <div class="proof-thumb-media">${thumbSvg}</div>
+            <div class="proof-thumb-meta">
+              <div class="proof-thumb-title">${p.name}</div>
+              <div class="proof-thumb-sub">VECTOR · SEEDABLE</div>
+            </div>
+          </button>`;
+      }).join('');
+    } else {
+      railHtml = `
+        <button type="button" class="proof-thumb-card" id="strip-upload-img" style="min-width:118px;padding:10px;gap:4px">
+          <strong style="font-size:10px;color:var(--accent-signal)">IMAGE / SVG ↑</strong>
+          <span style="font-size:9px;color:var(--ink-muted)">UPLOAD OR CTRL+V</span>
+        </button>
+        <button type="button" class="proof-thumb-card" id="strip-upload-font" style="min-width:118px;padding:10px;gap:4px">
+          <strong style="font-size:10px;color:var(--accent-signal)">FONT PACK ↑</strong>
+          <span style="font-size:9px;color:var(--ink-muted)">.TTF / .OTF / .WOFF2</span>
+        </button>
+        ${this.benchAssets
+          .map(
+            (a, i) => `
+          <button type="button" class="proof-thumb-card" data-strip-tray="${i}" style="min-width:136px;padding:10px;gap:4px">
+            <strong style="font-size:9px;color:var(--ink-primary)">${escapeHtml(a.label.slice(0, 22))}</strong>
+            <span style="font-size:8px;color:var(--accent-signal)">${a.kind === 'texture-recipe' ? 'APPLY TEXTURE' : 'ADD PLATE'}</span>
           </button>`
           )
           .join('')}
-      </div>
+      `;
+    }
 
-      <div class="ctrl-row" style="margin-top:4px;border-top:1px solid var(--border-hard);padding-top:8px">
-        <div class="ctrl-label"><span>PASTE DIRECT IMAGE URL</span></div>
-        <div class="search-row">
-          <input class="field-input" id="paste-url-input" type="url" placeholder="https://... (CORS or via relay)" />
-          <button class="tool-btn" id="btn-add-url" type="button">ADD</button>
+    const pullLabel = isExpanded
+      ? '▾ TUCK BACK TO STRIP [ESC]'
+      : isCollapsed
+        ? '▲ OPEN PROOF STRIP [A]'
+        : '▲ PULL UP CONTACT SHEET [A]';
+
+    this.proofStripEl.innerHTML = `
+      <div class="proof-pull-bar" id="proof-pull-bar" title="Click to pull up / tuck back the proof drawer">
+        <span class="proof-pull-grip"></span>
+        <span>${pullLabel}</span>
+        <span class="proof-pull-grip"></span>
+      </div>
+      <div class="proof-strip-head">
+        <div class="proof-strip-left">
+          <button type="button" class="strip-tab${this.drawerTab === 'archive' ? ' active' : ''}" data-st-tab="archive">ARCHIVE</button>
+          <button type="button" class="strip-tab${this.drawerTab === 'procedural' ? ' active' : ''}" data-st-tab="procedural">PROCEDURAL</button>
+          <button type="button" class="strip-tab${this.drawerTab === 'bench' ? ' active' : ''}" data-st-tab="bench">BENCH</button>
+          ${
+            this.drawerTab === 'archive'
+              ? `<span class="strip-sep"></span>
+                 <button type="button" class="strip-tab${this.archiveSource === 'curated' ? ' active' : ''}" data-src="curated">CURATED</button>
+                 <button type="button" class="strip-tab${this.archiveSource === 'wikimedia' ? ' active' : ''}" data-src="wikimedia">WIKIMEDIA</button>
+                 <button type="button" class="strip-tab${this.archiveSource === 'aic' ? ' active' : ''}" data-src="aic">AIC</button>
+                 ${
+                   this.archiveSource === 'curated'
+                     ? `<span class="strip-sep"></span>
+                        <button type="button" class="strip-tab${this.activePackId === 'all' ? ' active' : ''}" data-pack="all">ALL</button>
+                        ${CURATED_PACKS.map(
+                          (p) =>
+                            `<button type="button" class="strip-tab${this.activePackId === p.id ? ' active' : ''}" data-pack="${p.id}">${p.label.split(' ')[0]}</button>`
+                        ).join('')}`
+                     : `<form id="strip-search-form" style="display:flex;gap:4px">
+                          <input class="strip-search" id="strip-search-q" type="text" placeholder="woodcut, diagram, skull..." value="${escapeAttr(this.archiveQuery)}" />
+                          <button type="submit" class="strip-tab active">GO</button>
+                        </form>`
+                 }`
+              : ''
+          }
+        </div>
+        <div class="proof-strip-right">
+          <button type="button" class="strip-tab${this.dropTarget === 'cover' ? ' active' : ''}" data-drop-target="cover" title="Clicks place directly onto the cover">→ COVER</button>
+          <button type="button" class="strip-tab${this.dropTarget === 'bench' ? ' active' : ''}" data-drop-target="bench" title="Clicks park cutouts on the dotted pasteboard beside your cover">→ BENCH</button>
+          <button type="button" class="strip-tab" id="btn-strip-collapse" title="${isCollapsed ? 'Show proof strip' : 'Collapse proof strip'}">${isCollapsed ? '▲' : '▾'}</button>
         </div>
       </div>
-
-      <div class="ctrl-row">
-        <div class="ctrl-label"><span>OPTIONAL CLOUDFLARE RELAY URL</span></div>
-        <div class="search-row">
-          <input class="field-input" id="relay-url-input" type="url" placeholder="https://your-relay.workers.dev" value="${escapeAttr(getCorsRelayUrl())}" />
-          <button class="tool-btn" id="btn-save-relay" type="button">SET</button>
+      <div class="proof-body">
+        ${this.archiveLoading ? `<div class="drawer-note">SEARCHING PUBLIC DOMAIN ARCHIVE...</div>` : ''}
+        ${this.archiveError ? `<div class="drawer-note">${escapeHtml(this.archiveError)}</div>` : ''}
+        <div class="proof-rail" id="proof-rail">${railHtml}</div>
+        <div class="proof-expanded-extras">
+          <div class="ctrl-row">
+            <div class="ctrl-label"><span>PASTE DIRECT IMAGE URL</span></div>
+            <div class="search-row">
+              <input class="field-input" id="paste-url-input" type="url" placeholder="https://... (CORS or via relay)" />
+              <button class="tool-btn" id="btn-add-url" type="button">ADD</button>
+            </div>
+          </div>
+          <div class="ctrl-row">
+            <div class="ctrl-label"><span>OPTIONAL CLOUDFLARE RELAY URL</span></div>
+            <div class="search-row">
+              <input class="field-input" id="relay-url-input" type="url" placeholder="https://your-relay.workers.dev" value="${escapeAttr(getCorsRelayUrl())}" />
+              <button class="tool-btn" id="btn-save-relay" type="button">SET</button>
+            </div>
+          </div>
         </div>
       </div>
     `;
 
-    this.drawerBodyEl.querySelectorAll<HTMLButtonElement>('[data-src]').forEach((btn) => {
+    // Clicking the top pull bar toggles Strip <-> Expanded Contact Sheet (or opens from collapsed)
+    this.proofStripEl.querySelector('#proof-pull-bar')?.addEventListener('click', () => {
+      if (this.stripMode === 'collapsed') this.setStripMode('strip');
+      else if (this.stripMode === 'strip') this.setStripMode('expanded');
+      else this.setStripMode('strip');
+    });
+
+    this.proofStripEl.querySelector('#btn-strip-collapse')?.addEventListener('click', () => {
+      this.setStripMode(this.stripMode === 'collapsed' ? 'strip' : 'collapsed');
+    });
+
+    // Horizontal mouse-wheel scrolling when in 1-row filmstrip mode
+    const rail = this.proofStripEl.querySelector<HTMLElement>('#proof-rail');
+    rail?.addEventListener(
+      'wheel',
+      (ev) => {
+        if (this.stripMode === 'strip' && Math.abs(ev.deltaY) > Math.abs(ev.deltaX)) {
+          ev.preventDefault();
+          rail.scrollLeft += ev.deltaY;
+        }
+      },
+      { passive: false }
+    );
+
+    this.proofStripEl.querySelectorAll<HTMLButtonElement>('[data-st-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.drawerTab = btn.dataset.stTab as DrawerTab;
+        if (this.stripMode === 'collapsed') this.stripMode = 'strip';
+        this.proofStripEl.classList.remove('collapsed');
+        if (this.drawerTab === 'bench') void this.refreshBenchAssets();
+        this.renderDrawer();
+      });
+    });
+
+    this.proofStripEl.querySelectorAll<HTMLButtonElement>('[data-src]').forEach((btn) => {
       btn.addEventListener('click', () => {
         this.archiveSource = btn.dataset.src as ArchiveSourceMode;
         this.archiveError = '';
@@ -967,31 +1066,58 @@ export class BricoleurStudio {
       });
     });
 
-    this.drawerBodyEl.querySelectorAll<HTMLButtonElement>('[data-pack]').forEach((btn) => {
+    this.proofStripEl.querySelectorAll<HTMLButtonElement>('[data-pack]').forEach((btn) => {
       btn.addEventListener('click', () => {
         this.activePackId = btn.dataset.pack || 'all';
         this.renderDrawer();
       });
     });
 
-    const form = this.drawerBodyEl.querySelector<HTMLFormElement>('#archive-search-form');
-    form?.addEventListener('submit', (ev) => {
-      ev.preventDefault();
-      const q = (this.drawerBodyEl.querySelector('#archive-q') as HTMLInputElement)?.value || '';
-      this.archiveQuery = q;
-      void this.runLiveArchiveSearch(q);
+    this.proofStripEl.querySelectorAll<HTMLButtonElement>('[data-drop-target]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.dropTarget = btn.dataset.dropTarget as 'cover' | 'bench';
+        this.renderDrawer();
+      });
     });
 
-    this.drawerBodyEl.querySelectorAll<HTMLButtonElement>('[data-plate-idx]').forEach((btn) => {
+    this.proofStripEl
+      .querySelector<HTMLFormElement>('#strip-search-form')
+      ?.addEventListener('submit', (ev) => {
+        ev.preventDefault();
+        const q = (this.proofStripEl.querySelector('#strip-search-q') as HTMLInputElement)?.value || '';
+        this.archiveQuery = q;
+        void this.runLiveArchiveSearch(q);
+      });
+
+    this.proofStripEl.querySelectorAll<HTMLButtonElement>('[data-strip-plate]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const idx = Number(btn.dataset.plateIdx);
-        const item = visiblePlates[idx];
+        const item = visiblePlates[Number(btn.dataset.stripPlate)];
         if (item) this.addArchivePlate(item);
       });
     });
 
-    this.drawerBodyEl.querySelector('#btn-add-url')?.addEventListener('click', () => {
-      const input = this.drawerBodyEl.querySelector('#paste-url-input') as HTMLInputElement;
+    this.proofStripEl.querySelectorAll<HTMLButtonElement>('[data-strip-proc]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.addProceduralPlate(btn.dataset.stripProc as ProceduralPlateId);
+      });
+    });
+
+    this.proofStripEl
+      .querySelector('#strip-upload-img')
+      ?.addEventListener('click', () => this.fileInputEl.click());
+    this.proofStripEl
+      .querySelector('#strip-upload-font')
+      ?.addEventListener('click', () => this.fontInputEl.click());
+
+    this.proofStripEl.querySelectorAll<HTMLButtonElement>('[data-strip-tray]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const asset = this.benchAssets[Number(btn.dataset.stripTray)];
+        if (asset) this.applyIncomingBenchAsset(asset);
+      });
+    });
+
+    this.proofStripEl.querySelector('#btn-add-url')?.addEventListener('click', () => {
+      const input = this.proofStripEl.querySelector('#paste-url-input') as HTMLInputElement;
       const url = input.value.trim();
       if (!url) return;
       this.addArchivePlate({
@@ -1006,8 +1132,8 @@ export class BricoleurStudio {
       input.value = '';
     });
 
-    this.drawerBodyEl.querySelector('#btn-save-relay')?.addEventListener('click', () => {
-      const input = this.drawerBodyEl.querySelector('#relay-url-input') as HTMLInputElement;
+    this.proofStripEl.querySelector('#btn-save-relay')?.addEventListener('click', () => {
+      const input = this.proofStripEl.querySelector('#relay-url-input') as HTMLInputElement;
       setCorsRelayUrl(input.value);
       showBenchToast(input.value.trim() ? 'SAVED CLOUDFLARE RELAY URL' : 'CLEARED RELAY URL');
     });
@@ -1020,8 +1146,8 @@ export class BricoleurStudio {
     try {
       this.archiveResults =
         this.archiveSource === 'aic'
-          ? await searchAicPublicDomain(query, { printsOnly: true, limit: 18 })
-          : await searchWikimediaCommons(query, { illustrationBias: true, limit: 18 });
+          ? await searchAicPublicDomain(query, { printsOnly: true, limit: 24 })
+          : await searchWikimediaCommons(query, { illustrationBias: true, limit: 24 });
       if (this.archiveResults.length === 0) {
         this.archiveError = 'No plates found for that query. Try "woodcut", "botanical", or "astronomy".';
       }
@@ -1034,91 +1160,9 @@ export class BricoleurStudio {
     }
   }
 
-  private renderProceduralDrawer(): void {
-    const colors = resolveCoverColors(this.doc);
-    this.drawerBodyEl.innerHTML = `
-      <div class="drawer-note">
-        Print-native vector plates powered by <strong>mimeographist/core</strong>. Layer behind Ink-Lifted archival woodcuts or export as pure SVG paths.
-      </div>
-      <div class="plate-grid">
-        ${PROCEDURAL_PLATES.map((p) => {
-          const thumbSvg = buildProceduralPlateSvg({
-            generatorId: p.id,
-            seed: p.defaultSeed,
-            width: 240,
-            height: 300,
-            complexity: p.defaultComplexity,
-            density: p.defaultDensity,
-            strokeWeight: p.defaultStrokeWeight,
-            primaryInk: colors.ink,
-            spotInk: colors.spot,
-            paper: colors.paper,
-          });
-          return `
-            <button type="button" class="plate-card" data-proc-id="${p.id}" title="${escapeAttr(p.tagline)}">
-              <div class="plate-thumb">${thumbSvg}</div>
-              <div class="plate-card-meta">
-                <div class="plate-card-title">${p.name}</div>
-                <div class="plate-card-sub">VECTOR · SEEDABLE</div>
-              </div>
-            </button>`;
-        }).join('')}
-      </div>
-    `;
-
-    this.drawerBodyEl.querySelectorAll<HTMLButtonElement>('[data-proc-id]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        this.addProceduralPlate(btn.dataset.procId as ProceduralPlateId);
-      });
-    });
-  }
-
   private async refreshBenchAssets(): Promise<void> {
     this.benchAssets = await listBenchAssets();
-    if (this.drawerTab === 'bench') this.renderBenchDrawer();
-  }
-
-  private renderBenchDrawer(): void {
-    this.drawerBodyEl.innerHTML = `
-      <button type="button" class="full-btn" id="btn-drawer-upload-img">UPLOAD IMAGE / SVG ↑</button>
-      <button type="button" class="full-btn" id="btn-drawer-upload-font">UPLOAD FONT PACK (.TTF/.WOFF2) ↑</button>
-      <div class="drawer-note">
-        Tip: Copy any image from <strong>insideoutlibrary.com</strong> or <strong>noisemaker.app</strong> and press <strong>Ctrl+V</strong> directly on the canvas.
-      </div>
-      <div class="ctrl-label" style="margin-top:4px">
-        <span>BRUTALBENCH TRANSFER TRAY</span>
-        <strong>${this.benchAssets.length}</strong>
-      </div>
-      <div class="layer-list" id="bench-tray-list">
-        ${
-          this.benchAssets.length === 0
-            ? `<div class="drawer-note">No transferred assets yet. Click <strong>USE ON COVER →</strong> in MIMEOGRAPHIST to push a live texture here.</div>`
-            : this.benchAssets
-                .map(
-                  (a, i) => `
-              <div class="layer-row" data-tray-idx="${i}">
-                <span class="layer-row-name">${escapeHtml(a.label)}</span>
-                <span class="micro-btn">${a.kind === 'texture-recipe' ? 'APPLY' : 'ADD'}</span>
-              </div>`
-                )
-                .join('')
-        }
-      </div>
-    `;
-
-    this.drawerBodyEl
-      .querySelector('#btn-drawer-upload-img')
-      ?.addEventListener('click', () => this.fileInputEl.click());
-    this.drawerBodyEl
-      .querySelector('#btn-drawer-upload-font')
-      ?.addEventListener('click', () => this.fontInputEl.click());
-
-    this.drawerBodyEl.querySelectorAll<HTMLElement>('[data-tray-idx]').forEach((row) => {
-      row.addEventListener('click', () => {
-        const asset = this.benchAssets[Number(row.dataset.trayIdx)];
-        if (asset) this.applyIncomingBenchAsset(asset);
-      });
-    });
+    if (this.drawerTab === 'bench') this.renderDrawer();
   }
 
   /* ==================== RIGHT INSPECTOR ==================== */
@@ -1724,16 +1768,46 @@ export class BricoleurStudio {
     const { width, height } = getDocDimensions(this.doc);
     this.artboardOverlayEl.innerHTML = '';
 
-    // Clipping drag & resize boxes
+    // Clipping drag & resize boxes (supports live Pasteboard parking outside the artboard!)
+    const colors = resolveCoverColors(this.doc);
     for (const clip of this.doc.clippings) {
       const box = document.createElement('div');
       const isSel = this.selection?.kind === 'clipping' && this.selection.id === clip.id;
-      box.className = `canvas-box${isSel ? ' selected' : ''}`;
+      const isOutsideArtboard =
+        clip.x + clip.w <= 0.01 || clip.x >= 0.99 || clip.y + clip.h <= 0.01 || clip.y >= 0.99;
+      box.className = `canvas-box${isSel ? ' selected' : ''}${isOutsideArtboard ? ' on-bench' : ''}`;
       box.style.left = `${clip.x * width}px`;
       box.style.top = `${clip.y * height}px`;
       box.style.width = `${clip.w * width}px`;
       box.style.height = `${clip.h * height}px`;
-      box.innerHTML = `<span class="canvas-box-tag">PLATE · ${escapeHtml(clip.label.slice(0, 18))}</span><span class="resize-handle"></span>`;
+
+      let benchPreviewHtml = '';
+      if (isOutsideArtboard) {
+        if (clip.source.kind === 'procedural') {
+          const previewSvg = buildProceduralPlateSvg({
+            generatorId: clip.source.generatorId,
+            seed: clip.source.seed,
+            width: 200,
+            height: 220,
+            complexity: clip.source.complexity,
+            density: clip.source.density,
+            strokeWeight: clip.source.strokeWeight,
+            primaryInk: colors.ink,
+            spotInk: colors.spot,
+            paper: colors.paper,
+          });
+          benchPreviewHtml = `<div class="canvas-box-bench-preview">${previewSvg}</div>`;
+        } else {
+          const srcUrl =
+            clip.source.kind === 'archive'
+              ? clip.source.thumbUrl || clip.source.url
+              : clip.source.objectUrl;
+          benchPreviewHtml = `<div class="canvas-box-bench-preview"><img src="${escapeAttr(srcUrl)}" crossorigin="anonymous" alt=""/></div>`;
+        }
+      }
+
+      const tagPrefix = isOutsideArtboard ? 'BENCH' : 'PLATE';
+      box.innerHTML = `${benchPreviewHtml}<span class="canvas-box-tag">${tagPrefix} · ${escapeHtml(clip.label.slice(0, 18))}</span><span class="resize-handle"></span>`;
 
       this.bindBoxDrag(box, {
         onSelect: () => {
@@ -1743,8 +1817,8 @@ export class BricoleurStudio {
         },
         onMove: (dxPx, dyPx) => {
           clip.lockedToLayout = false;
-          clip.x = clampRange(clip.x + dxPx / width, -0.5, 0.95);
-          clip.y = clampRange(clip.y + dyPx / height, -0.5, 0.95);
+          clip.x = clampRange(clip.x + dxPx / width, -0.95, 1.45);
+          clip.y = clampRange(clip.y + dyPx / height, -0.45, 1.15);
           this.scheduleRender();
         },
         onResize: (dxPx, dyPx) => {
