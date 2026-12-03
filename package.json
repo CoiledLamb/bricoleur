@@ -1,0 +1,24 @@
+{
+  "name": "bricoleur",
+  "version": "0.1.0",
+  "description": "Zero-dependency brutalist cover, sleeve, and poster studio combining public-domain archival plates, print-native procedural graphics, custom typography, and live MIMEOGRAPHIST print decay.",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/CoiledLamb/bricoleur.git"
+  },
+  "scripts": {
+    "dev": "vite --port 5174",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --port 4174"
+  },
+  "dependencies": {
+    "brutalbench": "file:../brutalbench",
+    "mimeographist": "file:../mimeographist"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.3",
+    "vite": "^6.2.0"
+  }
+}
