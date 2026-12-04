@@ -8,8 +8,11 @@ import {
   deleteBenchAsset,
   getBenchAsset,
   listBenchAssetMeta,
-  openOrFocusStudioWindow,
+  reserveStudioWindow,
+  cancelReservedStudioWindow,
+  type StudioAssetInput,
 } from 'brutalbench/bus';
+import { type BenchAppId, findBenchApp } from 'brutalbench/apps';
 import { copyTextToClipboard, downloadBlob, downloadTextFile } from 'brutalbench/io';
 import { getBenchBrandLockup } from 'brutalbench/mascots';
 import {
@@ -23,6 +26,7 @@ import { bindStudioShortcuts } from 'brutalbench/shortcuts';
 import { mountBrandSwitcher } from 'brutalbench/switcher';
 import { getBenchTheme, initBenchTheme, setBenchTheme } from 'brutalbench/theme';
 import { attachDropzoneScrim, showBenchToast } from 'brutalbench/toast';
+import { createBenchSendToMenu } from 'brutalbench/tray';
 import { createViewportController, ViewportController } from 'brutalbench/viewport';
 import { randomSeedString } from 'mimeographist/core';
 import {
@@ -153,7 +157,7 @@ function createStarterBoard(): BoardDocument {
     id: 'note-seed-1',
     label: 'BENCH NOTES // 01',
     body:
-      'MAGPIE WORKFLOW:\n• FORAGE BELOW OR PASTE (CTRL+V)\n• DBL-CLICK ANY PLATE → PLATE LAB\n• KNOCK OUT PAPER WITH INK LIFT\n• PUSH → TESSELATOR OR MIMEO ↗',
+      'MAGPIE WORKFLOW:\n• FORAGE BELOW OR PASTE (CTRL+V)\n• DBL-CLICK ANY PLATE → PLATE LAB\n• KNOCK OUT PAPER WITH INK LIFT\n• SEND TO ▾ TESSELATOR, MIMEO OR GEOMETER',
     x: 1370,
     y: 120,
     w: 360,
@@ -301,12 +305,11 @@ export class BricoleurStudio {
           </nav>
           <div class="export-actions">
             <button class="btn" id="btn-save-json" title="Save portable .bricoleur.json board">JSON</button>
-            <button class="btn btn-primary" id="btn-push-tessel" title="Push active prepared plate live to TESSELATOR">PUSH → TESSEL</button>
             <div class="png-split">
-              <button class="btn" id="btn-dl-png" title="Download prepared plate .PNG">.PNG</button>
+              <button class="btn" id="btn-dl-png" title="Download .PNG (active plate, or the whole collage in 03)">.PNG</button>
               <button class="btn btn-dpi" id="btn-png-scale" title="Cycle PNG export scale (1× / 2× / 4×)">2×</button>
             </div>
-            <button class="btn" id="btn-dl-svg" title="Download prepared plate .SVG">.SVG</button>
+            <button class="btn btn-primary" id="btn-dl-svg" title="Download .SVG (active plate, or the whole collage in 03)">EXPORT .SVG</button>
           </div>
         </header>
 
@@ -403,7 +406,6 @@ export class BricoleurStudio {
 
     // Topbar export & push
     this.q('#btn-save-json').addEventListener('click', () => void this.exportBoardJson());
-    this.q('#btn-push-tessel').addEventListener('click', () => void this.pushActiveToTesselator(false));
     this.q('#btn-dl-png').addEventListener('click', () => void this.downloadActivePlate('png'));
     this.q('#btn-dl-svg').addEventListener('click', () => void this.downloadActivePlate('svg'));
     this.pngScaleBtnEl.addEventListener('click', () => {
@@ -640,8 +642,7 @@ export class BricoleurStudio {
         <div class="stage-toolbar-right">
           <button class="tool-btn signal" id="tb-open-lab" ${hasSpec ? '' : 'disabled'} title="Open selected specimen in Plate Lab (2)">PREP IN LAB →</button>
           <button class="tool-btn" id="tb-add-collage" ${hasSpec ? '' : 'disabled'} title="Place the selected plate on the collage artboard (3)">+ COLLAGE</button>
-          <button class="tool-btn" id="tb-open-tessel" ${hasSpec ? '' : 'disabled'} title="Push active plate &amp; open TESSELATOR">TESSEL ↗</button>
-          <button class="tool-btn" id="tb-open-mimeo" ${hasSpec ? '' : 'disabled'} title="Send active plate to MIMEOGRAPHIST density engine">MIMEO ↗</button>
+          <span id="tb-sendto-slot"></span>
           <button class="tool-btn" id="tb-theme" title="Toggle Darkroom / Paper Light UI">${themeLabel}</button>
         </div>
       `;
@@ -673,8 +674,7 @@ export class BricoleurStudio {
           <button class="tool-btn" id="tb-col-clear" ${this.collage.layers.length ? '' : 'disabled'} title="Remove every layer from the artboard">CLEAR</button>
         </div>
         <div class="stage-toolbar-right">
-          <button class="tool-btn signal" id="tb-open-tessel" title="Send the collage to TESSELATOR as one plate">TESSEL ↗</button>
-          <button class="tool-btn" id="tb-open-mimeo" title="Send the collage to MIMEOGRAPHIST for print decay">MIMEO ↗</button>
+          <span id="tb-sendto-slot"></span>
           <button class="tool-btn" id="tb-theme" title="Toggle Darkroom / Paper Light UI">${themeLabel}</button>
         </div>
       `;
@@ -702,8 +702,7 @@ export class BricoleurStudio {
           <button class="tool-btn" id="tb-reset-prep" ${hasSpec ? '' : 'disabled'} title="Reset crop, levels, and treatment">RESET PREP</button>
         </div>
         <div class="stage-toolbar-right">
-          <button class="tool-btn signal" id="tb-open-tessel" ${hasSpec ? '' : 'disabled'} title="Push prepared plate &amp; open TESSELATOR">TESSEL ↗</button>
-          <button class="tool-btn" id="tb-open-mimeo" ${hasSpec ? '' : 'disabled'} title="Send prepared plate to MIMEOGRAPHIST (round-trip)">MIMEO ↗</button>
+          <span id="tb-sendto-slot"></span>
           <button class="tool-btn" id="tb-theme" title="Toggle Darkroom / Paper Light UI">${themeLabel}</button>
         </div>
       `;
@@ -739,8 +738,7 @@ export class BricoleurStudio {
       });
     }
 
-    this.q('#tb-open-tessel').addEventListener('click', () => void this.pushActiveToTesselator(true));
-    this.q('#tb-open-mimeo').addEventListener('click', () => void this.sendActiveToMimeographist());
+    this.mountSendToMenu(this.mode === 'collage' ? this.collage.layers.length > 0 : hasSpec);
     this.q('#tb-theme').addEventListener('click', () => {
       this.theme = setBenchTheme(this.theme === 'dark' ? 'light' : 'dark', true);
       this.renderToolbar();
@@ -1976,16 +1974,11 @@ export class BricoleurStudio {
       <div class="section${this.openSections.sec3 ? '' : ' collapsed'}">
         <div class="section-head" data-toggle-sec="sec3">
           <div class="section-head-left">
-            <span class="section-title">03 SUITE HANDOFF</span>
+            <span class="section-title">03 EXPORT</span>
             <span class="section-badge">${activeSpec ? activeSpec.label.slice(0, 12) : '—'}</span>
           </div>
         </div>
         <div class="section-body">
-          <button type="button" class="full-btn signal" id="ho-push-tessel" ${activeSpec ? '' : 'disabled'}>PUSH TO TESSELATOR TRAY</button>
-          <div class="btn-grid-2">
-            <button type="button" class="full-btn outline-signal" id="ho-open-tessel" ${activeSpec ? '' : 'disabled'}>OPEN TESSEL ↗</button>
-            <button type="button" class="full-btn" id="ho-open-mimeo" ${activeSpec ? '' : 'disabled'}>SEND MIMEO ↗</button>
-          </div>
           <div class="btn-grid-2">
             <button type="button" class="full-btn" id="ho-dl-png" ${activeSpec ? '' : 'disabled'}>EXPORT .PNG</button>
             <button type="button" class="full-btn" id="ho-dl-svg" ${activeSpec ? '' : 'disabled'}>EXPORT .SVG</button>
@@ -2307,15 +2300,10 @@ export class BricoleurStudio {
       <div class="section${this.openSections.sec4 ? '' : ' collapsed'}">
         <div class="section-head" data-toggle-sec="sec4">
           <div class="section-head-left">
-            <span class="section-title">04 HANDOFF &amp; EXPORT</span>
+            <span class="section-title">04 EXPORT</span>
           </div>
         </div>
         <div class="section-body">
-          <button type="button" class="full-btn signal" id="ho-push-tessel">PUSH TO TESSELATOR TRAY</button>
-          <div class="btn-grid-2">
-            <button type="button" class="full-btn outline-signal" id="ho-open-tessel">OPEN TESSEL ↗</button>
-            <button type="button" class="full-btn" id="ho-open-mimeo">SEND MIMEO ↗</button>
-          </div>
           <div class="btn-grid-2">
             <button type="button" class="full-btn" id="ho-dl-png">EXPORT .PNG</button>
             <button type="button" class="full-btn" id="ho-dl-svg">EXPORT .SVG</button>
@@ -2597,15 +2585,6 @@ export class BricoleurStudio {
   }
 
   private wireHandoffButtons(): void {
-    this.inspectorEl.querySelector('#ho-push-tessel')?.addEventListener('click', () => {
-      void this.pushActiveToTesselator(false);
-    });
-    this.inspectorEl.querySelector('#ho-open-tessel')?.addEventListener('click', () => {
-      void this.pushActiveToTesselator(true);
-    });
-    this.inspectorEl.querySelector('#ho-open-mimeo')?.addEventListener('click', () => {
-      void this.sendActiveToMimeographist();
-    });
     this.inspectorEl.querySelector('#ho-dl-png')?.addEventListener('click', () => {
       void this.downloadActivePlate('png');
     });
@@ -3092,94 +3071,103 @@ export class BricoleurStudio {
     }
   }
 
-  private async pushActiveToTesselator(openTab: boolean): Promise<void> {
-    if (this.mode === 'collage') {
-      await this.sendCollage('tesselator', openTab);
-      return;
+  /** One SEND TO ▾ menu in the stage toolbar, same bench component as the other studios. */
+  private mountSendToMenu(enabled: boolean): void {
+    const slot = this.toolbarEl.querySelector<HTMLElement>('#tb-sendto-slot');
+    if (!slot) return;
+    const what = this.mode === 'collage' ? 'the whole collage, as one plate' : 'the active plate';
+    const menu = createBenchSendToMenu({
+      currentApp: 'bricoleur',
+      kind: 'plate-image',
+      label: 'SEND TO ▾',
+      buttonClassName: 'tool-btn signal',
+      onSelectTarget: (target) => this.sendToStudio(target),
+    });
+    const trigger = menu.querySelector<HTMLButtonElement>('button');
+    if (trigger) {
+      trigger.disabled = !enabled;
+      trigger.title = enabled
+        ? `Send ${what} to another studio (opens it)`
+        : this.mode === 'collage'
+          ? 'Add a plate to the collage first'
+          : 'Select a specimen first';
     }
-    const spec = this.getActiveSpecimen();
-    if (!spec) {
-      showBenchToast('SELECT A SPECIMEN FIRST', { tone: 'warn' });
-      return;
-    }
-    try {
-      const img = await this.loadSpecimenImage(spec);
-      const payload = await withCredits(
-        await exportPreparedPlatePayload(img, spec.prep, spec.label, { scale: 2 }),
-        [creditFromSpecimen(spec)]
-      );
-
-      // Omit sessionId so any already-open TESSELATOR tab refreshes its Transfer Tray
-      // AND places the plate immediately into its selected cell.
-      const res = await this.busController.sendToStudio(
-        'tesselator',
-        {
-          kind: 'plate-image',
-          label: spec.label,
-          blob: payload.blob,
-          mimeType: payload.mimeType,
-          width: payload.width,
-          height: payload.height,
-          paletteId: spec.prep.paletteId,
-          hasAlpha: hasTransparentPaper(spec.prep.mode),
-        },
-        { openTab }
-      );
-
-      void this.refreshBenchAssets();
-
-      if (openTab) {
-        showBenchToast(`SENT "${spec.label}" TO TESSELATOR ↗`, { tone: 'signal' });
-      } else {
-        showBenchToast(`PUSHED "${spec.label}" TO TESSELATOR TRAY`, {
-          tone: 'signal',
-          actionLabel: 'OPEN TESSEL ↗',
-          onAction: () => {
-            openOrFocusStudioWindow('tesselator', res.targetUrl);
-          },
-        });
-      }
-    } catch {
-      showBenchToast('COULD NOT PREPARE PLATE FOR TESSELATOR (CORS ERROR)', { tone: 'warn' });
-    }
+    slot.replaceWith(menu);
   }
 
-  private async sendActiveToMimeographist(): Promise<void> {
-    if (this.mode === 'collage') {
-      await this.sendCollage('mimeographist', true);
+  /** Active prepared plate as a bench asset. Mimeographist gets a PNG it can sample. */
+  private async buildActivePlateAsset(target: BenchAppId): Promise<StudioAssetInput | null> {
+    const spec = this.getActiveSpecimen();
+    if (!spec) return null;
+    const img = await this.loadSpecimenImage(spec);
+    const payload = await withCredits(
+      await exportPreparedPlatePayload(img, spec.prep, spec.label, {
+        ...(target === 'mimeographist' ? { forceFormat: 'png' as const } : {}),
+        scale: 2,
+      }),
+      [creditFromSpecimen(spec)]
+    );
+    return {
+      kind: 'plate-image',
+      label: spec.label,
+      blob: payload.blob,
+      mimeType: payload.mimeType,
+      width: payload.width,
+      height: payload.height,
+      paletteId: spec.prep.paletteId,
+      hasAlpha: hasTransparentPaper(spec.prep.mode),
+    };
+  }
+
+  /** The collage flattened to one PNG plate (credits ride along in iTXt). */
+  private async buildCollageAsset(): Promise<StudioAssetInput | null> {
+    if (this.collage.layers.length === 0) return null;
+    const built = await this.buildCollageExport();
+    const blob = await rasterizeCollage(built.svg, built.width, built.height, 2, built.credits);
+    return {
+      kind: 'plate-image',
+      label: `COLLAGE ${COLLAGE_SIZES[this.collage.size].label}`,
+      blob,
+      mimeType: 'image/png',
+      width: built.width * 2,
+      height: built.height * 2,
+      hasAlpha: this.collage.paper === 'none',
+    };
+  }
+
+  /**
+   * Every bricoleur send goes through here: always opens (or focuses) the target studio.
+   * The tab is claimed before any await so popup blockers still count the click.
+   */
+  private async sendToStudio(target: BenchAppId): Promise<void> {
+    const tab = reserveStudioWindow(target);
+    const name = findBenchApp(target)?.name ?? target.toUpperCase();
+    let input: StudioAssetInput | null;
+    try {
+      input = this.mode === 'collage' ? await this.buildCollageAsset() : await this.buildActivePlateAsset(target);
+    } catch {
+      cancelReservedStudioWindow(tab);
+      showBenchToast(`COULD NOT PREPARE PLATE FOR ${name} (CHECK PLATE CORS)`, { tone: 'warn' });
       return;
     }
-    const spec = this.getActiveSpecimen();
-    if (!spec) {
-      showBenchToast('SELECT A SPECIMEN FIRST', { tone: 'warn' });
+    if (!input) {
+      cancelReservedStudioWindow(tab);
+      showBenchToast(this.mode === 'collage' ? 'ADD A PLATE TO THE COLLAGE FIRST' : 'SELECT A SPECIMEN FIRST', {
+        tone: 'warn',
+      });
       return;
     }
     try {
-      const img = await this.loadSpecimenImage(spec);
-      const payload = await withCredits(
-        await exportPreparedPlatePayload(img, spec.prep, spec.label, {
-          forceFormat: 'png',
-          scale: 2,
-        }),
-        [creditFromSpecimen(spec)]
-      );
-
-      await this.busController.sendToStudio(
-        'mimeographist',
-        {
-          kind: 'plate-image',
-          label: spec.label,
-          blob: payload.blob,
-          mimeType: payload.mimeType,
-          width: payload.width,
-          height: payload.height,
-          paletteId: spec.prep.paletteId,
-        },
-        { openTab: true, expectReturn: true }
-      );
-      showBenchToast(`SENT "${spec.label}" TO MIMEOGRAPHIST ↗`, { tone: 'signal' });
+      await this.busController.sendToStudio(target, input, {
+        openTab: true,
+        reservedWindow: tab,
+        // Only mimeographist offers ← SEND BACK today
+        expectReturn: target === 'mimeographist',
+      });
+      void this.refreshBenchAssets();
+      showBenchToast(`SENT "${input.label}" TO ${name} ↗`, { tone: 'signal' });
     } catch {
-      showBenchToast('COULD NOT SEND PLATE TO MIMEOGRAPHIST (CORS ERROR)', { tone: 'warn' });
+      showBenchToast(`COULD NOT SEND TO ${name}`, { tone: 'warn' });
     }
   }
 
@@ -3576,10 +3564,6 @@ export class BricoleurStudio {
             <button type="button" class="full-btn" id="col-dl-png" ${doc.layers.length ? '' : 'disabled'}>EXPORT .PNG</button>
             <button type="button" class="full-btn" id="col-dl-svg" ${doc.layers.length ? '' : 'disabled'}>EXPORT .SVG</button>
           </div>
-          <div class="btn-grid-2">
-            <button type="button" class="full-btn outline-signal" id="col-tessel" ${doc.layers.length ? '' : 'disabled'}>SEND TESSEL ↗</button>
-            <button type="button" class="full-btn" id="col-mimeo" ${doc.layers.length ? '' : 'disabled'}>SEND MIMEO ↗</button>
-          </div>
           <div class="ctrl-row">
             <div class="ctrl-label"><span>CREDITS</span><a href="#" id="col-copy-credits">COPY</a></div>
             <div class="meta-box collage-credits">${
@@ -3690,8 +3674,6 @@ export class BricoleurStudio {
 
     q('#col-dl-png')?.addEventListener('click', () => void this.downloadCollage('png'));
     q('#col-dl-svg')?.addEventListener('click', () => void this.downloadCollage('svg'));
-    q('#col-tessel')?.addEventListener('click', () => void this.sendCollage('tesselator', true));
-    q('#col-mimeo')?.addEventListener('click', () => void this.sendCollage('mimeographist', true));
     q('#col-copy-credits')?.addEventListener('click', (ev) => {
       ev.preventDefault();
       const specs = this.collage.layers
@@ -3745,33 +3727,6 @@ export class BricoleurStudio {
       }
     } catch {
       showBenchToast('COLLAGE EXPORT FAILED (CHECK PLATE CORS)', { tone: 'warn' });
-    }
-  }
-
-  private async sendCollage(target: 'tesselator' | 'mimeographist', openTab: boolean): Promise<void> {
-    if (this.collage.layers.length === 0) {
-      showBenchToast('ADD A PLATE TO THE COLLAGE FIRST', { tone: 'warn' });
-      return;
-    }
-    try {
-      const built = await this.buildCollageExport();
-      const blob = await rasterizeCollage(built.svg, built.width, built.height, 2, built.credits);
-      await this.busController.sendToStudio(
-        target,
-        {
-          kind: 'plate-image',
-          label: `COLLAGE ${COLLAGE_SIZES[this.collage.size].label}`,
-          blob,
-          mimeType: 'image/png',
-          width: built.width * 2,
-          height: built.height * 2,
-          hasAlpha: this.collage.paper === 'none',
-        },
-        target === 'mimeographist' ? { openTab, expectReturn: true } : { openTab }
-      );
-      showBenchToast(`SENT COLLAGE TO ${target.toUpperCase()} ↗`, { tone: 'signal' });
-    } catch {
-      showBenchToast(`COULD NOT SEND COLLAGE TO ${target.toUpperCase()}`, { tone: 'warn' });
     }
   }
 
