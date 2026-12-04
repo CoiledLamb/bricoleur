@@ -1447,47 +1447,6 @@
   color: var(--ink-primary);
 }
 
-.palette-grid {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 4px;
-}
-
-.pal-chip {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  padding: 4px 5px;
-  border: 1px solid var(--border-hard);
-  background: var(--bg-app);
-  color: var(--ink-secondary);
-  font-family: var(--font-mono);
-  font-size: 8px;
-  font-weight: 600;
-  cursor: pointer;
-  overflow: hidden;
-  text-align: left;
-}
-
-.pal-chip.active {
-  border-color: var(--accent-signal);
-  color: var(--ink-primary);
-  background: var(--bg-elevated);
-}
-
-.pal-dot {
-  width: 11px;
-  height: 11px;
-  border: 1px solid var(--border-bright);
-  flex-shrink: 0;
-}
-
-.pal-name {
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
 .meta-box {
   padding: 7px 8px;
   border: 1px solid var(--border-hard);
