@@ -2212,7 +2212,7 @@ export class BricoleurStudio {
                   <input type="range" class="slider" id="rng-tspeck" min="0" max="80" step="1" value="${p.traceSpeck ?? 6}" />
                 </div>
                 ${this.renderInkToneControl(p.inkTone)}
-                ${p.inkTone === 'primary' || p.inkTone === 'spot' ? this.renderPalettePicker(p.paletteId) : ''}
+                ${p.inkTone === 'primary' || p.inkTone === 'spot' ? this.renderPalettePicker() : ''}
                 <div class="meta-box">Filled vector paths traced from the plate. <b>.SVG</b> scales, recolors and cuts cleanly; <b>.PNG</b> renders sharp at any size.</div>
               `
               : `<div class="meta-box">Clean cropped &amp; leveled original plate. <b>INK LIFT</b> strips the paper to transparency, <b>TRACE</b> turns the ink into real vector paths, <b>MIMEO</b> re-screens it as 1-bit / halftone.</div>`;
