@@ -17,17 +17,30 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: bricoleur
     steps:
+      # package.json depends on "file:../brutalbench", so mirror the local
+      # side-by-side layout: the studio in ./bricoleur, brutalbench in ./brutalbench.
       - uses: actions/checkout@v4
+        with:
+          path: bricoleur
+      - uses: actions/checkout@v4
+        with:
+          repository: CoiledLamb/brutalbench
+          ref: main
+          path: brutalbench
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
+          cache-dependency-path: bricoleur/package-lock.json
       - run: npm ci
       - run: npm run build
       - uses: actions/upload-pages-artifact@v3
         with:
-          path: dist
+          path: bricoleur/dist
 
   deploy:
     environment:
