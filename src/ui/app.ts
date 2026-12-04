@@ -8,8 +8,8 @@ import {
   deleteBenchAsset,
   getBenchAsset,
   listBenchAssetMeta,
-  reserveStudioWindow,
   cancelReservedStudioWindow,
+  studioSendToast,
   type StudioAssetInput,
 } from 'brutalbench/bus';
 import { type BenchAppId, findBenchApp } from 'brutalbench/apps';
@@ -3140,7 +3140,8 @@ export class BricoleurStudio {
    * The tab is claimed before any await so popup blockers still count the click.
    */
   private async sendToStudio(target: BenchAppId): Promise<void> {
-    const tab = reserveStudioWindow(target);
+    // Presence-aware: reuses an already-open target tab instead of opening a duplicate
+    const tab = this.busController.reserveStudioWindow(target);
     const name = findBenchApp(target)?.name ?? target.toUpperCase();
     let input: StudioAssetInput | null;
     try {
@@ -3158,14 +3159,14 @@ export class BricoleurStudio {
       return;
     }
     try {
-      await this.busController.sendToStudio(target, input, {
+      const res = await this.busController.sendToStudio(target, input, {
         openTab: true,
         reservedWindow: tab,
         // Only mimeographist offers ← SEND BACK today
         expectReturn: target === 'mimeographist',
       });
       void this.refreshBenchAssets();
-      showBenchToast(`SENT "${input.label}" TO ${name} ↗`, { tone: 'signal' });
+      showBenchToast(studioSendToast(target, res), { tone: 'signal' });
     } catch {
       showBenchToast(`COULD NOT SEND TO ${name}`, { tone: 'warn' });
     }
