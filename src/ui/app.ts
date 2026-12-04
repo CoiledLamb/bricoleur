@@ -13,13 +13,12 @@ import {
 import { copyTextToClipboard, downloadBlob, downloadTextFile } from 'brutalbench/io';
 import { getBenchBrandLockup } from 'brutalbench/mascots';
 import {
-  type BenchPaletteId,
-  getAllBenchPalettes,
+  type BenchPaletteSpec,
   getBenchPalette,
   publishSwatchesAsBenchPalette,
-  removeCustomBenchPalette,
   subscribeBenchPalettes,
 } from 'brutalbench/palettes';
+import { type BenchPaletteEditorHandle, mountBenchPaletteEditor } from 'brutalbench/palette-editor';
 import { bindStudioShortcuts } from 'brutalbench/shortcuts';
 import { mountBrandSwitcher } from 'brutalbench/switcher';
 import { getBenchTheme, initBenchTheme, setBenchTheme } from 'brutalbench/theme';
@@ -217,6 +216,9 @@ export class BricoleurStudio {
   private pngScale = 2;
   private saveState: 'saved' | 'saving' = 'saved';
   private saveTimer: number | null = null;
+  private paletteHost: HTMLElement | null = null;
+  private paletteEditor: BenchPaletteEditorHandle | null = null;
+  private paletteTarget: { spec: SpecimenCard; commit: (fit?: boolean) => void } | null = null;
   private openSections: Record<SectionId, boolean> = {
     sec1: true,
     sec2: true,
@@ -2141,12 +2143,12 @@ export class BricoleurStudio {
             <input type="range" class="slider" id="rng-soft" min="0.01" max="0.40" step="0.01" value="${p.softness}" />
           </div>
           ${this.renderInkToneControl(p.inkTone)}
-          ${p.inkTone === 'primary' || p.inkTone === 'spot' ? this.renderPalettePicker(p.paletteId) : ''}
+          ${p.inkTone === 'primary' || p.inkTone === 'spot' ? this.renderPalettePicker() : ''}
         `
         : p.mode === 'duotone'
           ? `
             ${this.renderInkToneControl(p.inkTone)}
-            ${this.renderPalettePicker(p.paletteId)}
+            ${this.renderPalettePicker()}
             <button type="button" class="full-btn${p.invertPalette ? ' outline-signal' : ''}" id="btn-inv-pal">INVERT STOCK / INK</button>
           `
           : p.mode === 'mimeo-vec'
@@ -2180,7 +2182,7 @@ export class BricoleurStudio {
                 </div>
               </div>
               ${this.renderInkToneControl(p.inkTone)}
-              ${p.inkTone === 'primary' || p.inkTone === 'spot' ? this.renderPalettePicker(p.paletteId) : ''}
+              ${p.inkTone === 'primary' || p.inkTone === 'spot' ? this.renderPalettePicker() : ''}
             `
             : p.mode === 'trace'
               ? `
@@ -2353,30 +2355,59 @@ export class BricoleurStudio {
     `;
   }
 
-  private renderPalettePicker(activeId: BenchPaletteId): string {
-    const activeSpec = getBenchPalette(activeId);
+  private renderPalettePicker(): string {
     return `
       <div class="ctrl-row">
         <div class="ctrl-label"><span>PRINT PALETTE</span></div>
-        <div class="palette-grid">
-          ${getAllBenchPalettes()
-            .filter((pal) => pal.bg !== null)
-            .map(
-              (pal) => `
-            <button type="button" class="pal-chip${pal.id === activeId ? ' active' : ''}" data-pal="${pal.id}" title="${escapeAttr(pal.isCustom ? `${pal.name} (Shift+Click to remove)` : pal.name)}">
-              <span class="pal-dot" style="background:${pal.previewBg};box-shadow:inset 5px 0 0 ${pal.previewFg}"></span>
-              <span class="pal-name">${escapeHtml(pal.name.split('/')[0].trim())}</span>
-            </button>`
-            )
-            .join('')}
-        </div>
-        ${
-          activeSpec.isCustom
-            ? `<button type="button" class="full-btn warn" id="btn-del-custom-pal" style="margin-top:4px">REMOVE CUSTOM PALETTE (${escapeHtml(activeSpec.name)}) ×</button>`
-            : ''
-        }
+        <div class="pal-editor-slot"></div>
       </div>
     `;
+  }
+
+  /** Points a prep at a palette: by id, plus an inline copy when the id alone can't find it. */
+  private applyPalette(prep: SpecimenCard['prep'], pal: BenchPaletteSpec): void {
+    prep.paletteId = pal.id;
+    // Customs live in one browser's IndexedDB and live editor drafts nowhere, so inline them.
+    const resolvable = !pal.isCustom && getBenchPalette(pal.id).id === pal.id;
+    prep.palette = resolvable
+      ? null
+      : {
+          name: pal.name,
+          family: 'custom',
+          ground: pal.ground,
+          ramp: pal.ramp.map((st) => ({ ...st })),
+          ...(pal.spots?.length ? { spots: [...pal.spots] } : {}),
+          ...(pal.interp ? { interp: pal.interp } : {}),
+        };
+  }
+
+  /**
+   * One editor for the app's lifetime, moved into each fresh inspector render so an open
+   * popover, its scroll and its draft survive rebuilds. It edits the selected specimen's prep.
+   */
+  private bindPaletteEditor(spec: SpecimenCard, commit: (fit?: boolean) => void): void {
+    const slot = this.inspectorEl.querySelector('.pal-editor-slot');
+    if (!slot) return;
+    this.paletteTarget = { spec, commit };
+    if (!this.paletteHost) {
+      this.paletteHost = document.createElement('div');
+      this.paletteEditor = mountBenchPaletteEditor(this.paletteHost, {
+        currentApp: 'bricoleur',
+        value: spec.prep.paletteId,
+        onPreview: (pal) => {
+          if (!this.paletteTarget) return;
+          this.applyPalette(this.paletteTarget.spec.prep, pal);
+          this.paletteTarget.commit(false);
+        },
+        onChange: (pal) => {
+          if (!this.paletteTarget) return;
+          this.applyPalette(this.paletteTarget.spec.prep, pal);
+          this.paletteTarget.commit(false);
+        },
+      });
+    }
+    this.paletteEditor?.setValue(spec.prep.paletteId, spec.prep.palette ?? null);
+    slot.replaceWith(this.paletteHost);
   }
 
   private wireLabInspectorEvents(spec: SpecimenCard): void {
@@ -2507,34 +2538,7 @@ export class BricoleurStudio {
       });
     });
 
-    this.inspectorEl.querySelectorAll<HTMLButtonElement>('[data-pal]').forEach((btn) => {
-      btn.addEventListener('click', (ev) => {
-        const id = btn.dataset.pal as BenchPaletteId;
-        const spec = getBenchPalette(id);
-        if (ev.shiftKey && spec.isCustom) {
-          void removeCustomBenchPalette(id).then(() => {
-            if (p.paletteId === id) p.paletteId = 'paper-ink';
-            this.renderInspector();
-            commit(false);
-            showBenchToast('REMOVED CUSTOM BUS PALETTE');
-          });
-          return;
-        }
-        p.paletteId = id;
-        this.renderInspector();
-        commit(false);
-      });
-    });
-
-    this.inspectorEl.querySelector('#btn-del-custom-pal')?.addEventListener('click', () => {
-      const id = p.paletteId;
-      void removeCustomBenchPalette(id).then(() => {
-        p.paletteId = 'paper-ink';
-        this.renderInspector();
-        commit(false);
-        showBenchToast('REMOVED CUSTOM BUS PALETTE');
-      });
-    });
+    this.bindPaletteEditor(spec, commit);
 
     this.inspectorEl.querySelector('#btn-inv-pal')?.addEventListener('click', () => {
       p.invertPalette = !p.invertPalette;

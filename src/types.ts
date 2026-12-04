@@ -1,4 +1,4 @@
-import type { BenchPaletteId } from 'brutalbench/palettes';
+import type { BenchPalette, BenchPaletteId } from 'brutalbench/palettes';
 
 export type WorkspaceMode = 'pinboard' | 'lab' | 'collage';
 
@@ -42,6 +42,8 @@ export interface PlatePrepState {
   /** 0.01..0.40 alpha edge feathering */
   softness: number;
   paletteId: BenchPaletteId;
+  /** Inline copy of a custom or draft palette; null/missing for palettes the bus resolves by id. */
+  palette?: Omit<BenchPalette, 'id'> | null;
   invertPalette: boolean;
   inkTone: InkToneChoice;
   mimeoGenerator: 'bitmap-dither' | 'halftone-transfer' | 'photocopy';
