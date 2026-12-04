@@ -193,12 +193,8 @@
   background: var(--bg-panel);
   border-bottom: 1px solid var(--border-hard);
   user-select: none;
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-
-.stage-toolbar::-webkit-scrollbar {
-  display: none;
+  position: relative;
+  z-index: 20;
 }
 
 .stage-toolbar-left,
@@ -207,6 +203,19 @@
   align-items: center;
   gap: 6px;
   min-width: 0;
+}
+
+/* Narrow windows: the left tools scroll sideways; the right group (SEND TO menu) never clips */
+.stage-toolbar-left {
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.stage-toolbar-left::-webkit-scrollbar {
+  display: none;
+}
+
+.stage-toolbar-right {
   flex-shrink: 0;
 }
 
