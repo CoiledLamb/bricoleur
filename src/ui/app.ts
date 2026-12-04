@@ -8,298 +8,226 @@ import {
   putBenchAsset,
   subscribeBenchEvents,
 } from 'brutalbench/bus';
-import { BENCH_FORMATS, BenchFormatId } from 'brutalbench/formats';
-import { copyTextToClipboard, downloadTextFile } from 'brutalbench/io';
+import { copyTextToClipboard, downloadBlob, downloadTextFile } from 'brutalbench/io';
 import { BENCH_PALETTES, BenchPaletteId } from 'brutalbench/palettes';
 import { bindStudioShortcuts } from 'brutalbench/shortcuts';
 import { mountBrandSwitcher } from 'brutalbench/switcher';
 import { getBenchTheme, initBenchTheme, setBenchTheme } from 'brutalbench/theme';
 import { attachDropzoneScrim, showBenchToast } from 'brutalbench/toast';
 import { createViewportController, ViewportController } from 'brutalbench/viewport';
-import {
-  decodeStateFromHash,
-  DEFAULT_COMPOSITOR,
-  DEFAULT_DENSITY_FIELD,
-  DEFAULT_DISTORTION,
-  encodeStateToHash,
-  GENERATOR_MAP,
-  getDefaultParams,
-  PRESETS,
-  randomSeedString,
-  ShareableStatePayload,
-} from 'mimeographist/core';
+import { randomSeedString } from 'mimeographist/core';
 import {
   getCorsRelayUrl,
+  hasCorsRelay,
   loadCorsSafeImage,
+  resolveFetchableImageUrl,
   searchAicPublicDomain,
-  searchWikimediaCommons,
+  searchForageCorpus,
   setCorsRelayUrl,
+  SHUFFLE_SEEDS,
 } from '../archive/clients';
 import { CURATED_PACKS, CURATED_PLATES } from '../archive/curatedPacks';
 import {
-  exportCoverPng,
-  exportCoverSvg,
-  renderCoverPreviewBlobForBench,
-} from '../engine/exporter';
+  exportPreparedPlatePayload,
+  extractSpecimenPalette,
+  fitCropRectToAspect,
+  getAspectRatioNumber,
+  getOrientedDimensions,
+  renderOrientedSourceCanvas,
+  renderPreparedPlatePreview,
+  resolvePrepColors,
+} from '../engine/plateLab';
 import {
-  CURATED_FONTS,
-  getAllFontEntries,
-  hydrateStudioFonts,
-  importFontFiles,
-} from '../engine/fonts';
-import { imageElementToPngBlob } from '../engine/inkLift';
-import {
-  buildCoverSvg,
-  getDocDimensions,
-  getTextBlockBoundsPx,
-  resolveCoverColors,
-} from '../engine/renderer';
-import { applyLayoutArchetype, buildLayoutGeometry, LAYOUT_ARCHETYPES } from '../layouts';
-import { buildProceduralPlateSvg, PROCEDURAL_PLATES } from '../procedural';
+  getCachedBlobUrl,
+  hydrateBoardBlobs,
+  loadBoardDoc,
+  parseAndHydratePortableBoard,
+  pruneUnusedBlobs,
+  putLocalBlob,
+  resolveLocalBlobUrl,
+  saveBoardDoc,
+  serializeBoardToPortableJson,
+} from '../store/boardDb';
 import {
   ArchivePlateResult,
-  ClippingItem,
-  ClippingTreatmentMode,
-  CoverDocument,
-  createDefaultTreatment,
-  LayoutArchetypeId,
-  ProceduralPlateId,
-  TextBlock,
+  BoardDocument,
+  BoardItem,
+  clonePrep,
+  createDefaultPrep,
+  CropAspectId,
+  ForageCorpus,
+  InkToneChoice,
+  LabBackdropMode,
+  NoteCard,
+  OrientationFilter,
+  PlateTreatmentMode,
+  SpecimenCard,
+  SwatchCard,
+  WorkspaceMode,
 } from '../types';
 import { BRICOLEUR_MARK_SVG, BRICOLEUR_WORDMARK_SVG } from './wordmark';
 
-type DrawerTab = 'archive' | 'procedural' | 'bench';
-type ArchiveSourceMode = 'curated' | 'aic' | 'wikimedia';
-type SectionId = 'format' | 'clipping' | 'typography' | 'finish';
+type DrawerTab = 'forage' | 'curated' | 'relay' | 'bus';
+type SectionId = 'sec1' | 'sec2' | 'sec3' | 'sec4';
 
-interface SelectionRef {
-  kind: 'clipping' | 'text';
-  id: string;
-}
+const BOARD_W = 1920;
+const BOARD_H = 1280;
 
-function makePresetPayload(presetId: string): ShareableStatePayload {
-  const preset = PRESETS.find((p) => p.id === presetId) ?? PRESETS[0];
-  const gen = GENERATOR_MAP[preset.generator];
-  return {
-    v: 3,
-    g: preset.generator,
-    s: preset.seed,
-    a: '4:5',
-    p: preset.palette,
-    i: Boolean(preset.invert),
-    density: { ...DEFAULT_DENSITY_FIELD, ...(preset.density ?? {}) },
-    params: { ...getDefaultParams(gen), ...preset.params },
-    dist: { ...DEFAULT_DISTORTION, ...(preset.distortion ?? {}) },
-    comp: { ...DEFAULT_COMPOSITOR, ...(preset.compositor ?? {}) },
-  };
-}
+const FORAGE_SUBJECT_CHIPS = [
+  'engraving',
+  'woodcut',
+  'diagram',
+  'anatomy',
+  'botanical',
+  'architecture',
+  'celestial',
+  'map',
+  'alchemy',
+  'entomology',
+  'machine',
+  'serpent',
+];
 
-function createInitialDocument(): CoverDocument {
-  const doc: CoverDocument = {
-    v: 1,
-    formatId: '4:5',
-    customWidth: 880,
-    customHeight: 1100,
-    paletteId: 'paper-ink',
-    invertPalette: false,
-    layoutId: 'monograph',
-    marginPct: 5.5,
-    showGridRules: true,
-    showCropMarks: false,
-    clippings: [
-      {
-        id: 'clip-initial-1',
-        label: 'ORBITAL DIAGRAM',
-        source: {
-          kind: 'procedural',
-          generatorId: 'orbital-diagram',
-          seed: 'ORBT-31',
-          complexity: 58,
-          density: 54,
-          strokeWeight: 1.4,
-        },
-        x: 0.055,
-        y: 0.26,
-        w: 0.89,
-        h: 0.62,
-        rotation: 0,
-        flipX: false,
-        flipY: false,
-        cropShape: 'rect',
-        cropPanX: 0,
-        cropPanY: 0,
-        cropZoom: 1,
-        opacity: 1,
-        blendMode: 'normal',
-        frameBorder: false,
-        lockedToLayout: true,
-        treatment: createDefaultTreatment('ink-lift'),
-      },
-    ],
-    texts: [
-      {
-        id: 'txt-title',
-        role: 'title',
-        text: 'ARCHIVE OF\nFOUND FORMS',
-        x: 0.055,
-        y: 0.055,
-        w: 0.89,
-        fontFamily: CURATED_FONTS[0].family,
-        sizePct: 9.8,
-        weight: 800,
-        italic: false,
-        uppercase: true,
-        trackingEm: -0.04,
-        lineHeight: 0.92,
-        align: 'left',
-        ink: 'primary',
-        knockoutBg: 'none',
-        knockoutPad: 10,
-        lockedToLayout: true,
-      },
-      {
-        id: 'txt-subtitle',
-        role: 'subtitle',
-        text: 'A SPECIMEN MONOGRAPH ON REPROGRAPHIC COLLAGE',
-        x: 0.055,
-        y: 0.205,
-        w: 0.89,
-        fontFamily: CURATED_FONTS[1].family,
-        sizePct: 2.3,
-        weight: 500,
-        italic: false,
-        uppercase: true,
-        trackingEm: 0.08,
-        lineHeight: 1.25,
-        align: 'left',
-        ink: 'primary',
-        knockoutBg: 'none',
-        knockoutPad: 6,
-        lockedToLayout: true,
-      },
-      {
-        id: 'txt-meta',
-        role: 'meta',
-        text: 'COILED LAMB PRESS',
-        x: 0.055,
-        y: 0.915,
-        w: 0.65,
-        fontFamily: CURATED_FONTS[0].family,
-        sizePct: 2.1,
-        weight: 700,
-        italic: false,
-        uppercase: true,
-        trackingEm: 0.04,
-        lineHeight: 1.2,
-        align: 'left',
-        ink: 'primary',
-        knockoutBg: 'none',
-        knockoutPad: 6,
-        lockedToLayout: true,
-      },
-      {
-        id: 'txt-badge',
-        role: 'badge',
-        text: 'NO. 01',
-        x: 0.72,
-        y: 0.915,
-        w: 0.225,
-        fontFamily: CURATED_FONTS[1].family,
-        sizePct: 2.0,
-        weight: 600,
-        italic: false,
-        uppercase: true,
-        trackingEm: 0.1,
-        lineHeight: 1.2,
-        align: 'right',
-        ink: 'spot',
-        knockoutBg: 'none',
-        knockoutPad: 6,
-        lockedToLayout: true,
-      },
-    ],
-    finish: {
-      enabled: true,
-      presetId: 'copier-margin-82',
-      opacity: 0.42,
-      blendMode: 'multiply',
-      payload: makePresetPayload('copier-margin-82'),
+function createStarterBoard(): BoardDocument {
+  const picks = [CURATED_PLATES[0], CURATED_PLATES[3], CURATED_PLATES[10]].filter(Boolean);
+  const items: BoardItem[] = picks.map((p, i) => ({
+    kind: 'specimen',
+    id: `spec-seed-${i + 1}`,
+    label: p.title.toUpperCase().slice(0, 32),
+    tags: p.pack ? [p.pack] : [],
+    x: 90 + i * 420,
+    y: 110 + (i % 2) * 48,
+    w: 360,
+    h: 450,
+    zIndex: i + 1,
+    naturalW: 800,
+    naturalH: 1000,
+    source: {
+      kind: 'archive',
+      url: p.url,
+      thumbUrl: p.thumbUrl,
+      attribution: `${p.creator}${p.date ? ` (${p.date})` : ''}`,
+      archiveUrl: p.archiveUrl,
+      provider: 'curated',
+      license: p.license,
     },
+    prep: createDefaultPrep(i === 1 ? 'ink-lift' : 'original'),
+    showPrepped: i === 1,
+    createdAt: Date.now() - (3 - i) * 1000,
+  }));
+
+  items.push({
+    kind: 'note',
+    id: 'note-seed-1',
+    label: 'BENCH NOTES // 01',
+    body:
+      'MAGPIE WORKFLOW:\n• FORAGE BELOW OR PASTE (CTRL+V)\n• DBL-CLICK ANY PLATE → PLATE LAB\n• KNOCK OUT PAPER WITH INK LIFT\n• PUSH → TESSELATOR OR MIMEO ↗',
+    x: 1370,
+    y: 120,
+    w: 360,
+    h: 210,
+    zIndex: 10,
+    accent: 'signal',
+    createdAt: Date.now(),
+  });
+
+  return {
+    v: 2,
+    name: 'ARCHIVE BOARD 01',
+    items,
+    activeSpecimenId: items[0]?.id ?? null,
   };
-  applyLayoutArchetype(doc, 'monograph', true);
-  return doc;
 }
 
 export class BricoleurStudio {
   private root: HTMLElement;
-  private doc: CoverDocument;
+  private doc: BoardDocument = createStarterBoard();
+  private mode: WorkspaceMode = 'pinboard';
+  private selectedId: string | null = this.doc.activeSpecimenId;
   private sessionId = createBenchId('bric');
-  private selection: SelectionRef | null = { kind: 'clipping', id: 'clip-initial-1' };
+
+  // Plate Lab state
+  private cropMode = false;
+  private splitCompare = false;
+  private splitPct = 50;
+  private labBackdrop: LabBackdropMode = 'checker';
+  private labDocSize = { width: 720, height: 900 };
+
+  // Pull-up foraging drawer state
   private stripMode: 'collapsed' | 'strip' | 'expanded' = 'strip';
-  private dropTarget: 'cover' | 'bench' = 'cover';
-  private drawerTab: DrawerTab = 'archive';
-  private archiveSource: ArchiveSourceMode = 'curated';
+  private drawerTab: DrawerTab = 'curated';
   private activePackId = 'all';
-  private archiveQuery = '';
-  private archiveResults: ArchivePlateResult[] = [...CURATED_PLATES];
-  private archiveLoading = false;
-  private archiveError = '';
+  private forageCorpus: ForageCorpus = 'ia-books';
+  private forageQuery = 'serpent';
+  private forageOrientation: OrientationFilter = 'all';
+  private forageSmartExpand = true;
+  private activeBookFilter: { title: string; query: string } | null = null;
+  private forageResults: ArchivePlateResult[] = [];
+  private forageLoading = false;
+  private forageLoadingMore = false;
+  private forageError = '';
+  private forageHasMore = false;
+  private forageNextOffset = 0;
+  private forageNextPage = 1;
+  private forageTotalHits: number | undefined = undefined;
+  private aicQuery = 'engraving';
+  private aicResults: ArchivePlateResult[] = [];
+  private aicLoading = false;
+  private aicError = '';
   private benchAssets: BenchAsset[] = [];
-  private pngScale = 2;
-  private embedFontsInSvg = true;
+
+  // UI & persistence state
   private theme: 'dark' | 'light' = 'dark';
+  private pngScale = 2;
+  private saveState: 'saved' | 'saving' = 'saved';
+  private saveTimer: number | null = null;
   private openSections: Record<SectionId, boolean> = {
-    format: true,
-    clipping: true,
-    typography: true,
-    finish: true,
+    sec1: true,
+    sec2: true,
+    sec3: true,
+    sec4: true,
   };
-  private renderToken = 0;
-  private renderScheduled = false;
-  private lastSvg = '';
+  private stageRenderToken = 0;
   private viewport!: ViewportController;
 
   // Cached DOM refs
-  private proofStripEl!: HTMLElement;
+  private toolbarEl!: HTMLElement;
   private stageEl!: HTMLElement;
-  private artboardSurfaceEl!: HTMLElement;
-  private artboardSvgHostEl!: HTMLElement;
-  private artboardOverlayEl!: HTMLElement;
+  private surfaceEl!: HTMLElement;
+  private proofStripEl!: HTMLElement;
+  private inspectorEl!: HTMLElement;
   private zoomReadoutEl!: HTMLElement;
-  private hudDimEl!: HTMLElement;
-  private hudCountEl!: HTMLElement;
-  private hudFinishEl!: HTMLElement;
-  private themeBtnEl!: HTMLButtonElement;
+  private hudLeftEl!: HTMLElement;
+  private hudRightEl!: HTMLElement;
   private pngScaleBtnEl!: HTMLButtonElement;
-  private formatBodyEl!: HTMLElement;
-  private clippingBodyEl!: HTMLElement;
-  private typographyBodyEl!: HTMLElement;
-  private finishBodyEl!: HTMLElement;
   private fileInputEl!: HTMLInputElement;
-  private fontInputEl!: HTMLInputElement;
   private jsonInputEl!: HTMLInputElement;
 
   constructor(root: HTMLElement) {
     this.root = root;
-    this.doc = createInitialDocument();
     this.theme = getBenchTheme();
 
     this.mountShell();
     this.bindGlobalEvents();
-    this.renderDrawer();
-    this.renderInspector();
-    this.scheduleRender(true);
 
     initBenchTheme((next) => {
       this.theme = next;
-      this.syncThemeButton();
+      this.renderToolbar();
     });
 
-    void hydrateStudioFonts().then(() => {
-      this.renderTypographyInspector();
-      this.scheduleRender();
-    });
+    void this.bootstrap();
+  }
 
+  private async bootstrap(): Promise<void> {
+    const saved = await loadBoardDoc();
+    if (saved && saved.items.length > 0) {
+      this.doc = saved;
+      await hydrateBoardBlobs(this.doc);
+      this.selectedId =
+        this.doc.activeSpecimenId ?? this.doc.items[0]?.id ?? null;
+    }
+
+    this.renderAll(true);
     void this.initBenchHandoff();
   }
 
@@ -311,47 +239,33 @@ export class BricoleurStudio {
             ${BRICOLEUR_MARK_SVG}
             ${BRICOLEUR_WORDMARK_SVG}
           </div>
-          <nav class="mode-tabs" id="layout-tabs">
-            ${LAYOUT_ARCHETYPES.map(
-              (l) => `
-              <button class="mode-tab${l.id === this.doc.layoutId ? ' active' : ''}" data-layout="${l.id}" title="${l.tagline}">
-                <span class="code">${l.code}</span>
-                <span>${l.shortName}</span>
-              </button>`
-            ).join('')}
+          <nav class="mode-tabs" id="mode-tabs">
+            <button class="mode-tab active" data-mode="pinboard" title="Spatial foraging &amp; reference board (1)">
+              <span class="code">01</span>
+              <span>PINBOARD</span>
+            </button>
+            <button class="mode-tab" data-mode="lab" title="Crop, levels, Ink Lift &amp; MIMEO vector plate prep (2)">
+              <span class="code">02</span>
+              <span>PLATE LAB</span>
+            </button>
           </nav>
           <div class="export-actions">
-            <button class="btn" id="btn-save-json" title="Save .bricoleur.json project">JSON</button>
-            <button class="btn" id="btn-copy-svg" title="Copy editable SVG markup (C)">COPY</button>
-            <button class="btn btn-primary" id="btn-dl-svg" title="Download editable vector SVG">EXPORT .SVG</button>
+            <button class="btn" id="btn-save-json" title="Save portable .bricoleur.json board">JSON</button>
+            <button class="btn btn-primary" id="btn-push-tessel" title="Push active prepared plate live to TESSELATOR">PUSH → TESSEL</button>
             <div class="png-split">
-              <button class="btn" id="btn-dl-png" title="Download high-res raster PNG">.PNG</button>
-              <button class="btn btn-dpi" id="btn-png-scale" title="Cycle PNG scale (1× / 2× / 4×)">2×</button>
+              <button class="btn" id="btn-dl-png" title="Download prepared plate .PNG">.PNG</button>
+              <button class="btn btn-dpi" id="btn-png-scale" title="Cycle PNG export scale (1× / 2× / 4×)">2×</button>
             </div>
+            <button class="btn" id="btn-dl-svg" title="Download prepared plate .SVG">.SVG</button>
           </div>
         </header>
 
-        <main class="workspace" id="workspace">
+        <main class="workspace">
           <section class="stage-column">
-            <div class="stage-toolbar">
-              <div class="stage-toolbar-left">
-                <button class="tool-btn" id="btn-resnap" title="Re-snap typography & primary plate to active layout">RE-SNAP</button>
-                <button class="tool-btn" id="btn-add-text" title="Add extra text block">+ TEXT</button>
-                <button class="tool-btn" id="btn-load-json" title="Open saved .bricoleur.json project">LOAD ↑</button>
-              </div>
-              <div class="stage-toolbar-right">
-                <button class="tool-btn active" id="btn-grid-rules" title="Toggle layout grid & frame rules (G)">RULES [G]</button>
-                <button class="tool-btn" id="btn-crop-marks" title="Toggle print corner crop marks">CROPS</button>
-                <button class="tool-btn signal" id="btn-tune-mimeo-top" title="Open cover preview in MIMEOGRAPHIST to tune finishing texture">TUNE IN MIMEO ↗</button>
-                <button class="tool-btn" id="btn-theme" title="Toggle Darkroom / Paper Light UI">◐ LIGHT</button>
-              </div>
-            </div>
+            <div class="stage-toolbar" id="stage-toolbar"></div>
 
             <div class="viewport" id="viewport">
-              <div class="artboard-surface" id="artboard-surface">
-                <div class="artboard-svg-host" id="artboard-svg-host"></div>
-                <div class="artboard-overlay" id="artboard-overlay"></div>
-              </div>
+              <div class="stage-surface mode-pinboard" id="stage-surface"></div>
               <div class="viewport-zoom-controls">
                 <button class="zoom-btn" id="zoom-out" title="Zoom out">−</button>
                 <button class="zoom-btn" id="zoom-fit" title="Fit to viewport (0)">FIT</button>
@@ -360,62 +274,18 @@ export class BricoleurStudio {
               </div>
             </div>
 
-            <section class="proof-strip" id="proof-strip" aria-label="Pull-up Proof Drawer"></section>
+            <section class="proof-strip" id="proof-strip" aria-label="Pull-up Foraging Drawer"></section>
 
             <footer class="hud-bar">
-              <div>FORMAT <strong id="hud-dim">880×1100</strong> · PLATES <strong id="hud-count">1</strong></div>
-              <div>FINISH <strong id="hud-finish">COPIER 82</strong> · PARK CUTOUTS ON DOTTED BENCH OR PASTE (CTRL+V)</div>
+              <div id="hud-left">PINBOARD</div>
+              <div id="hud-right">SAVED LOCAL · DROP FILES OR PASTE (CTRL+V)</div>
             </footer>
           </section>
 
-          <aside class="inspector" id="inspector">
-            <div class="section" data-sec="format">
-              <div class="section-head" data-toggle-sec="format">
-                <div class="section-head-left">
-                  <span class="section-title">01 FORMAT & PAPER</span>
-                </div>
-                <div class="head-actions">
-                  <button class="micro-btn" id="btn-invert-pal" title="Invert ink & paper">INV</button>
-                </div>
-              </div>
-              <div class="section-body" id="sec-format"></div>
-            </div>
-
-            <div class="section" data-sec="clipping">
-              <div class="section-head" data-toggle-sec="clipping">
-                <div class="section-head-left">
-                  <span class="section-title">02 PLATES & INK LIFT</span>
-                  <span class="section-badge" id="badge-clips"></span>
-                </div>
-              </div>
-              <div class="section-body" id="sec-clipping"></div>
-            </div>
-
-            <div class="section" data-sec="typography">
-              <div class="section-head" data-toggle-sec="typography">
-                <div class="section-head-left">
-                  <span class="section-title">03 TYPOGRAPHY & FONTS</span>
-                </div>
-                <div class="head-actions">
-                  <button class="micro-btn" id="btn-upload-font" title="Upload local .ttf / .otf / .woff2 font pack">+ FONT ↑</button>
-                </div>
-              </div>
-              <div class="section-body" id="sec-typography"></div>
-            </div>
-
-            <div class="section" data-sec="finish">
-              <div class="section-head" data-toggle-sec="finish">
-                <div class="section-head-left">
-                  <span class="section-title">04 MIMEOGRAPHIST FINISH</span>
-                </div>
-              </div>
-              <div class="section-body" id="sec-finish"></div>
-            </div>
-          </aside>
+          <aside class="inspector" id="inspector"></aside>
         </main>
 
         <input type="file" id="file-upload-img" accept="image/*,.svg" multiple style="display:none" />
-        <input type="file" id="file-upload-font" accept=".ttf,.otf,.woff,.woff2" multiple style="display:none" />
         <input type="file" id="file-load-json" accept=".json,application/json" style="display:none" />
       </div>
     `;
@@ -425,84 +295,63 @@ export class BricoleurStudio {
       mountBrandSwitcher(brandEl, { currentApp: 'bricoleur' });
     }
 
-    this.proofStripEl = this.q('#proof-strip');
+    this.toolbarEl = this.q('#stage-toolbar');
     this.stageEl = this.q('#viewport');
-    this.artboardSurfaceEl = this.q('#artboard-surface');
-    this.artboardSvgHostEl = this.q('#artboard-svg-host');
-    this.artboardOverlayEl = this.q('#artboard-overlay');
+    this.surfaceEl = this.q('#stage-surface');
+    this.proofStripEl = this.q('#proof-strip');
+    this.inspectorEl = this.q('#inspector');
     this.zoomReadoutEl = this.q('#zoom-readout');
-    this.hudDimEl = this.q('#hud-dim');
-    this.hudCountEl = this.q('#hud-count');
-    this.hudFinishEl = this.q('#hud-finish');
-    this.themeBtnEl = this.q('#btn-theme') as HTMLButtonElement;
+    this.hudLeftEl = this.q('#hud-left');
+    this.hudRightEl = this.q('#hud-right');
     this.pngScaleBtnEl = this.q('#btn-png-scale') as HTMLButtonElement;
-    this.formatBodyEl = this.q('#sec-format');
-    this.clippingBodyEl = this.q('#sec-clipping');
-    this.typographyBodyEl = this.q('#sec-typography');
-    this.finishBodyEl = this.q('#sec-finish');
     this.fileInputEl = this.q('#file-upload-img') as HTMLInputElement;
-    this.fontInputEl = this.q('#file-upload-font') as HTMLInputElement;
     this.jsonInputEl = this.q('#file-load-json') as HTMLInputElement;
 
     this.viewport = createViewportController({
       stageEl: this.stageEl,
-      surfaceEl: this.artboardSurfaceEl,
-      getDocSize: () => getDocDimensions(this.doc),
+      surfaceEl: this.surfaceEl,
+      getDocSize: () =>
+        this.mode === 'pinboard'
+          ? { width: BOARD_W, height: BOARD_H }
+          : { width: this.labDocSize.width, height: this.labDocSize.height },
       onChange: (st) => {
         this.zoomReadoutEl.textContent = `${Math.round(st.zoom * 100)}%`;
       },
       canStartPan: (ev) => {
         const target = ev.target as HTMLElement | null;
-        return !target?.closest('.canvas-box');
+        return (
+          !target?.closest('.board-card') &&
+          !target?.closest('.crop-box') &&
+          !target?.closest('.lab-split-line') &&
+          !target?.closest('.viewport-zoom-controls')
+        );
       },
     });
-
-    this.syncThemeButton();
   }
 
   private q(sel: string): HTMLElement {
     const el = this.root.querySelector<HTMLElement>(sel);
-    if (!el) throw new Error(`Missing node ${sel}`);
+    if (!el) throw new Error(`Missing DOM element ${sel}`);
     return el;
   }
 
-  private syncThemeButton(): void {
-    this.themeBtnEl.textContent = this.theme === 'light' ? '◐ DARK' : '◐ LIGHT';
-  }
-
   private bindGlobalEvents(): void {
-    // Layout archetype tabs
-    this.root.querySelectorAll<HTMLButtonElement>('#layout-tabs .mode-tab').forEach((btn) => {
+    // Topbar mode switching
+    this.root.querySelectorAll<HTMLButtonElement>('#mode-tabs .mode-tab').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const id = btn.dataset.layout as LayoutArchetypeId;
-        this.switchLayout(id, false);
+        const next = btn.dataset.mode as WorkspaceMode;
+        this.setMode(next);
       });
     });
 
-    // Stage toolbar actions
-    this.q('#btn-resnap').addEventListener('click', () => {
-      applyLayoutArchetype(this.doc, this.doc.layoutId, true);
-      this.renderInspector();
-      this.scheduleRender();
-      showBenchToast(`RE-SNAPPED TO ${this.doc.layoutId.toUpperCase()}`);
-    });
-    this.q('#btn-add-text').addEventListener('click', () => this.addExtraTextBlock());
-    this.q('#btn-grid-rules').addEventListener('click', () => {
-      this.doc.showGridRules = !this.doc.showGridRules;
-      this.q('#btn-grid-rules').classList.toggle('active', this.doc.showGridRules);
-      this.scheduleRender();
-    });
-    this.q('#btn-crop-marks').addEventListener('click', () => {
-      this.doc.showCropMarks = !this.doc.showCropMarks;
-      this.q('#btn-crop-marks').classList.toggle('active', this.doc.showCropMarks);
-      this.scheduleRender();
-    });
-    this.q('#btn-tune-mimeo-top').addEventListener('click', () => {
-      void this.openCoverInMimeographist();
-    });
-    this.themeBtnEl.addEventListener('click', () => {
-      this.theme = setBenchTheme(this.theme === 'dark' ? 'light' : 'dark', true);
-      this.syncThemeButton();
+    // Topbar export & push
+    this.q('#btn-save-json').addEventListener('click', () => void this.exportBoardJson());
+    this.q('#btn-push-tessel').addEventListener('click', () => void this.pushActiveToTesselator(false));
+    this.q('#btn-dl-png').addEventListener('click', () => void this.downloadActivePlate('png'));
+    this.q('#btn-dl-svg').addEventListener('click', () => void this.downloadActivePlate('svg'));
+    this.pngScaleBtnEl.addEventListener('click', () => {
+      this.pngScale = this.pngScale === 1 ? 2 : this.pngScale === 2 ? 4 : 1;
+      this.pngScaleBtnEl.textContent = `${this.pngScale}×`;
     });
 
     // Zoom controls
@@ -511,148 +360,118 @@ export class BricoleurStudio {
     this.q('#zoom-fit').addEventListener('click', () => this.viewport.fit());
     this.zoomReadoutEl.addEventListener('click', () => this.viewport.setZoom(1));
 
-    // Inspector section accordions
-    this.root.querySelectorAll<HTMLElement>('[data-toggle-sec]').forEach((head) => {
-      head.addEventListener('click', (ev) => {
-        if ((ev.target as HTMLElement).closest('.head-actions')) return;
-        const sec = head.dataset.toggleSec as SectionId;
-        this.openSections[sec] = !this.openSections[sec];
-        head.closest('.section')?.classList.toggle('collapsed', !this.openSections[sec]);
-      });
-    });
-
-    this.q('#btn-invert-pal').addEventListener('click', () => {
-      this.doc.invertPalette = !this.doc.invertPalette;
-      this.q('#btn-invert-pal').classList.toggle('active', this.doc.invertPalette);
-      this.renderDrawer();
-      this.scheduleRender();
-    });
-
-    // Exports & JSON project IO
-    this.q('#btn-copy-svg').addEventListener('click', async () => {
-      const { svg } = await buildCoverSvg(this.doc, { embedCustomFonts: this.embedFontsInSvg });
-      const ok = await copyTextToClipboard(svg);
-      showBenchToast(ok ? 'COPIED EDITABLE SVG TO CLIPBOARD' : 'CLIPBOARD COPY FAILED');
-    });
-    this.q('#btn-dl-svg').addEventListener('click', async () => {
-      await exportCoverSvg(this.doc, { embedCustomFonts: this.embedFontsInSvg });
-      showBenchToast('EXPORTED .SVG COVER', { tone: 'signal' });
-    });
-    this.q('#btn-dl-png').addEventListener('click', async () => {
-      try {
-        await exportCoverPng(this.doc, this.pngScale);
-        showBenchToast(`EXPORTED ${this.pngScale}× .PNG COVER`, { tone: 'signal' });
-      } catch {
-        showBenchToast('PNG EXPORT FAILED (CHECK PLATE CORS)', { tone: 'warn' });
+    // Click bare viewport to deselect in pinboard mode
+    this.stageEl.addEventListener('pointerdown', (ev) => {
+      if (this.mode === 'pinboard' && ev.target === this.stageEl && ev.button === 0) {
+        if (this.selectedId !== null) {
+          this.selectedId = null;
+          this.renderStageSelectionState();
+          this.renderInspector();
+          this.renderToolbar();
+        }
       }
     });
-    this.pngScaleBtnEl.addEventListener('click', () => {
-      this.pngScale = this.pngScale === 1 ? 2 : this.pngScale === 2 ? 4 : 1;
-      this.pngScaleBtnEl.textContent = `${this.pngScale}×`;
+
+    // File inputs
+    this.fileInputEl.addEventListener('change', () => {
+      if (this.fileInputEl.files) void this.handleImageFiles(this.fileInputEl.files);
+      this.fileInputEl.value = '';
     });
 
-    this.q('#btn-save-json').addEventListener('click', () => {
-      downloadTextFile(
-        `bricoleur-${this.doc.layoutId}.bricoleur.json`,
-        JSON.stringify(this.doc, null, 2),
-        'application/json'
-      );
-      showBenchToast('SAVED .BRICOLEUR.JSON PROJECT');
-    });
-    this.q('#btn-load-json').addEventListener('click', () => this.jsonInputEl.click());
     this.jsonInputEl.addEventListener('change', async () => {
       const file = this.jsonInputEl.files?.[0];
       this.jsonInputEl.value = '';
       if (!file) return;
       try {
-        const parsed = JSON.parse(await file.text()) as CoverDocument;
-        if (parsed && parsed.v === 1 && Array.isArray(parsed.texts)) {
-          this.doc = parsed;
-          this.selection = parsed.clippings[0]
-            ? { kind: 'clipping', id: parsed.clippings[0].id }
-            : parsed.texts[0]
-              ? { kind: 'text', id: parsed.texts[0].id }
-              : null;
-          this.syncTopbarTabs();
-          this.renderInspector();
-          this.scheduleRender(true);
-          showBenchToast(`LOADED PROJECT: ${file.name.toUpperCase()}`);
-        }
+        const text = await file.text();
+        const loaded = await parseAndHydratePortableBoard(text);
+        this.doc = loaded;
+        this.selectedId = this.doc.activeSpecimenId ?? this.doc.items[0]?.id ?? null;
+        this.schedulePersist();
+        this.renderAll(true);
+        showBenchToast(`LOADED BOARD: ${file.name.toUpperCase()}`, { tone: 'signal' });
       } catch {
-        showBenchToast('INVALID .BRICOLEUR.JSON FILE', { tone: 'warn' });
+        showBenchToast('INVALID .BRICOLEUR.JSON BOARD FILE', { tone: 'warn' });
       }
     });
 
-    // File & font inputs
-    this.fileInputEl.addEventListener('change', () => {
-      if (this.fileInputEl.files) this.handleDroppedFiles(this.fileInputEl.files);
-      this.fileInputEl.value = '';
-    });
-    this.q('#btn-upload-font').addEventListener('click', () => this.fontInputEl.click());
-    this.fontInputEl.addEventListener('change', () => {
-      if (this.fontInputEl.files) void this.handleFontFiles(this.fontInputEl.files);
-      this.fontInputEl.value = '';
-    });
-
-    // Full-viewport drag & drop for images AND font packs
+    // Full-viewport drag & drop
     attachDropzoneScrim(document.body, {
-      title: 'DROP ARCHIVAL IMAGES OR FONT PACKS',
-      subtitle: 'PNG / JPG / WEBP / SVG  ·  TTF / OTF / WOFF2',
-      onFiles: (files) => this.handleDroppedFiles(files),
+      title: 'DROP IMAGES OR .BRICOLEUR.JSON BOARD',
+      subtitle: 'PNG / JPG / WEBP / SVG  ·  INSTANT PIN OR PLATE LAB',
+      onFiles: (files) => void this.handleDroppedFiles(files),
     });
 
-    // Clipboard paste (Ctrl+V) for instant image pasting from Inside Out Library or anywhere
+    // Clipboard paste (Ctrl+V)
     window.addEventListener('paste', (ev) => {
+      const active = document.activeElement;
+      const inTextInput =
+        active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement;
+
       const items = ev.clipboardData?.items;
       if (!items) return;
+      let pastedImg = false;
       for (const item of Array.from(items)) {
         if (item.type.startsWith('image/')) {
           const file = item.getAsFile();
           if (file) {
-            this.addLocalImageFile(file);
-            ev.preventDefault();
+            void this.addBlobSpecimen(file, `CLIPBOARD ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`);
+            pastedImg = true;
           }
+        }
+      }
+      if (pastedImg) {
+        ev.preventDefault();
+        return;
+      }
+
+      if (!inTextInput) {
+        const txt = ev.clipboardData?.getData('text/plain')?.trim();
+        if (txt && /^https?:\/\/.+\.(png|jpe?g|webp|gif|svg)(\?.*)?$/i.test(txt)) {
+          ev.preventDefault();
+          void this.addUrlSpecimen(txt);
         }
       }
     });
 
-    // Deselect when clicking bare artboard surface
-    this.artboardOverlayEl.addEventListener('pointerdown', (ev) => {
-      if (ev.target === this.artboardOverlayEl) {
-        this.selection = null;
-        this.renderSelectionOverlay();
-        this.renderClippingInspector();
-        this.renderTypographyInspector();
-      }
-    });
-
-    // Typing-safe studio shortcuts via brutalbench/shortcuts
+    // Keyboard shortcuts
     bindStudioShortcuts((ev) => {
-      if (ev.key === 'Escape' && this.stripMode === 'expanded') {
-        this.setStripMode('strip');
-        return;
+      if (ev.key === 'Escape') {
+        if (this.stripMode === 'expanded') {
+          this.setStripMode('strip');
+          return;
+        }
+        if (this.mode === 'lab' && this.cropMode) {
+          this.cropMode = false;
+          this.renderToolbar();
+          void this.renderStage();
+          this.renderInspector();
+          return;
+        }
       }
-      if (ev.key >= '1' && ev.key <= '5') {
-        const idx = Number(ev.key) - 1;
-        const layout = LAYOUT_ARCHETYPES[idx];
-        if (layout) this.switchLayout(layout.id, false);
+
+      if (ev.key === '1') {
+        this.setMode('pinboard');
+      } else if (ev.key === '2') {
+        this.setMode('lab');
       } else if (ev.key === 'a' || ev.key === 'A') {
         this.setStripMode(this.stripMode === 'expanded' ? 'strip' : 'expanded');
-      } else if (ev.key === 'g' || ev.key === 'G') {
-        this.doc.showGridRules = !this.doc.showGridRules;
-        this.q('#btn-grid-rules').classList.toggle('active', this.doc.showGridRules);
-        this.scheduleRender();
       } else if (ev.key === '0') {
         this.viewport.fit();
-      } else if (ev.key === 'c' || ev.key === 'C') {
-        void buildCoverSvg(this.doc, { embedCustomFonts: this.embedFontsInSvg }).then(({ svg }) =>
-          copyTextToClipboard(svg).then((ok) =>
-            showBenchToast(ok ? 'COPIED SVG TO CLIPBOARD' : 'COPY FAILED')
-          )
-        );
-      } else if (ev.key === 'Delete' || ev.key === 'Backspace') {
-        if (this.selection?.kind === 'clipping') {
-          this.removeClipping(this.selection.id);
+      } else if ((ev.key === 'k' || ev.key === 'K') && this.mode === 'lab') {
+        this.cropMode = !this.cropMode;
+        if (this.cropMode) this.splitCompare = false;
+        this.renderToolbar();
+        void this.renderStage();
+        this.renderInspector();
+      } else if ((ev.key === 'b' || ev.key === 'B') && this.mode === 'lab') {
+        this.splitCompare = !this.splitCompare;
+        if (this.splitCompare) this.cropMode = false;
+        this.renderToolbar();
+        void this.renderStage();
+      } else if ((ev.key === 'Delete' || ev.key === 'Backspace') && this.mode === 'pinboard') {
+        if (this.selectedId) {
+          this.removeBoardItem(this.selectedId);
         }
       }
     });
@@ -660,1228 +479,376 @@ export class BricoleurStudio {
     window.addEventListener('resize', () => this.viewport.fit());
   }
 
-  private setStripMode(mode: 'collapsed' | 'strip' | 'expanded'): void {
-    const prev = this.stripMode;
-    this.stripMode = mode;
-    this.proofStripEl.classList.toggle('collapsed', mode === 'collapsed');
-    this.proofStripEl.classList.toggle('expanded', mode === 'expanded');
-    if (mode !== 'collapsed' && this.drawerTab === 'bench') {
-      void this.refreshBenchAssets();
+  /* ==================== MODE & SELECTION HELPERS ==================== */
+
+  private setMode(next: WorkspaceMode): void {
+    if (next === 'lab') {
+      const spec = this.getActiveSpecimen();
+      if (spec) {
+        this.doc.activeSpecimenId = spec.id;
+        this.selectedId = spec.id;
+      }
     }
-    this.renderDrawer();
-    if (prev === 'collapsed' || mode === 'collapsed') {
-      requestAnimationFrame(() => this.viewport.fit());
-    }
+    this.mode = next;
+    this.cropMode = false;
+    this.root.querySelectorAll<HTMLButtonElement>('#mode-tabs .mode-tab').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.mode === next);
+    });
+    this.renderAll(true);
   }
 
-  private switchLayout(layoutId: LayoutArchetypeId, forceSnapAll: boolean): void {
-    applyLayoutArchetype(this.doc, layoutId, forceSnapAll);
-    this.syncTopbarTabs();
+  private getSelectedItem(): BoardItem | null {
+    if (!this.selectedId) return null;
+    return this.doc.items.find((it) => it.id === this.selectedId) ?? null;
+  }
+
+  private getActiveSpecimen(): SpecimenCard | null {
+    const sel = this.getSelectedItem();
+    if (sel?.kind === 'specimen') return sel;
+    if (this.doc.activeSpecimenId) {
+      const active = this.doc.items.find(
+        (it): it is SpecimenCard => it.kind === 'specimen' && it.id === this.doc.activeSpecimenId
+      );
+      if (active) return active;
+    }
+    return this.doc.items.find((it): it is SpecimenCard => it.kind === 'specimen') ?? null;
+  }
+
+  private getNextZIndex(): number {
+    return this.doc.items.reduce((m, it) => Math.max(m, it.zIndex), 0) + 1;
+  }
+
+  private selectItem(id: string | null): void {
+    this.selectedId = id;
+    const item = this.getSelectedItem();
+    if (item?.kind === 'specimen') {
+      this.doc.activeSpecimenId = item.id;
+    }
+    this.renderStageSelectionState();
+    this.renderToolbar();
     this.renderInspector();
-    this.scheduleRender();
+    this.updateHud();
   }
 
-  private syncTopbarTabs(): void {
-    this.root.querySelectorAll<HTMLButtonElement>('#layout-tabs .mode-tab').forEach((btn) => {
-      btn.classList.toggle('active', btn.dataset.layout === this.doc.layoutId);
-    });
-  }
-
-  private handleDroppedFiles(files: FileList): void {
-    const fontFiles: File[] = [];
-    const imgFiles: File[] = [];
-    for (const f of Array.from(files)) {
-      if (/\.(ttf|otf|woff2?)$/i.test(f.name)) fontFiles.push(f);
-      else if (f.type.startsWith('image/') || /\.svg$/i.test(f.name)) imgFiles.push(f);
-    }
-    if (fontFiles.length > 0) void this.handleFontFiles(fontFiles);
-    for (const img of imgFiles) this.addLocalImageFile(img);
-  }
-
-  private async handleFontFiles(files: FileList | File[]): Promise<void> {
-    try {
-      const added = await importFontFiles(files);
-      if (added.length > 0) {
-        const activeText = this.getSelectedText() ?? this.doc.texts[0];
-        if (activeText) activeText.fontFamily = added[0].family;
-        this.renderTypographyInspector();
-        this.scheduleRender();
-        showBenchToast(`LOADED ${added.length} CUSTOM FONT(S)`, { tone: 'signal' });
-      }
-    } catch {
-      showBenchToast('COULD NOT LOAD FONT FILE', { tone: 'warn' });
-    }
-  }
-
-  private addLocalImageFile(file: File): void {
-    const objectUrl = URL.createObjectURL(file);
-    const slot = this.getNextClippingSlot();
-    const clip: ClippingItem = {
-      id: createBenchId('clip'),
-      label: file.name.replace(/\.[^.]+$/, '').toUpperCase().slice(0, 28) || 'LOCAL PLATE',
-      source: { kind: 'upload', name: file.name, objectUrl },
-      ...slot,
-      rotation: 0,
-      flipX: false,
-      flipY: false,
-      cropShape: 'rect',
-      cropPanX: 0,
-      cropPanY: 0,
-      cropZoom: 1,
-      opacity: 1,
-      blendMode: 'normal',
-      frameBorder: false,
-      lockedToLayout: this.doc.clippings.length === 0,
-      treatment: createDefaultTreatment('ink-lift'),
-    };
-    this.doc.clippings.push(clip);
-    this.selection = { kind: 'clipping', id: clip.id };
-    this.renderClippingInspector();
-    this.scheduleRender();
-    showBenchToast(`ADDED PLATE: ${clip.label}`);
-  }
-
-  private getNextClippingSlot(): { x: number; y: number; w: number; h: number } {
-    if (this.dropTarget === 'bench') {
-      const benchCount = this.doc.clippings.filter(
-        (c) => c.x + c.w <= 0.02 || c.x >= 0.98
-      ).length;
-      const side = benchCount % 2 === 0 ? -0.46 : 1.08;
-      const row = Math.floor(benchCount / 2) % 3;
-      return {
-        x: side,
-        y: 0.06 + row * 0.31,
-        w: 0.38,
-        h: 0.28,
-      };
-    }
-    if (this.doc.clippings.length === 0) {
-      const { width, height } = getDocDimensions(this.doc);
-      const geom = buildLayoutGeometry(this.doc, width, height, resolveCoverColors(this.doc));
-      return { ...geom.primarySlot };
-    }
-    const n = this.doc.clippings.length;
-    const offset = ((n - 1) % 4) * 0.04;
-    return {
-      x: Math.min(0.45, 0.22 + offset),
-      y: Math.min(0.45, 0.28 + offset),
-      w: 0.48,
-      h: 0.42,
-    };
-  }
-
-  private addArchivePlate(item: ArchivePlateResult): void {
-    // Replace initial procedural placeholder if user hasn't added others yet & selects first archive plate?
-    // Keep multi-clipping natural: if only the default initial orbital plate exists, offer clean layering or replace via shift-click.
-    const slot = this.getNextClippingSlot();
-    const clip: ClippingItem = {
-      id: createBenchId('clip'),
-      label: item.title.slice(0, 32),
-      source: {
-        kind: 'archive',
-        url: item.url,
-        thumbUrl: item.thumbUrl,
-        attribution: `${item.creator}${item.date ? ` (${item.date})` : ''} · ${item.license}`,
-        archiveUrl: item.archiveUrl,
-        provider: item.provider,
-      },
-      ...slot,
-      rotation: 0,
-      flipX: false,
-      flipY: false,
-      cropShape: 'rect',
-      cropPanX: 0,
-      cropPanY: 0,
-      cropZoom: 1,
-      opacity: 1,
-      blendMode: 'normal',
-      frameBorder: false,
-      lockedToLayout: this.doc.clippings.length === 0,
-      treatment: createDefaultTreatment('ink-lift'),
-    };
-    this.doc.clippings.push(clip);
-    this.selection = { kind: 'clipping', id: clip.id };
-    this.renderClippingInspector();
-    this.scheduleRender();
-    showBenchToast(`PLACED: ${clip.label.toUpperCase()}`);
-  }
-
-  private addProceduralPlate(genId: ProceduralPlateId): void {
-    const meta = PROCEDURAL_PLATES.find((p) => p.id === genId) ?? PROCEDURAL_PLATES[0];
-    const slot = this.getNextClippingSlot();
-    const clip: ClippingItem = {
-      id: createBenchId('clip'),
-      label: meta.name,
-      source: {
-        kind: 'procedural',
-        generatorId: meta.id,
-        seed: randomSeedString(),
-        complexity: meta.defaultComplexity,
-        density: meta.defaultDensity,
-        strokeWeight: meta.defaultStrokeWeight,
-      },
-      ...slot,
-      rotation: 0,
-      flipX: false,
-      flipY: false,
-      cropShape: 'rect',
-      cropPanX: 0,
-      cropPanY: 0,
-      cropZoom: 1,
-      opacity: 1,
-      blendMode: 'normal',
-      frameBorder: false,
-      lockedToLayout: this.doc.clippings.length === 0,
-      treatment: createDefaultTreatment('ink-lift'),
-    };
-    this.doc.clippings.push(clip);
-    this.selection = { kind: 'clipping', id: clip.id };
-    this.renderClippingInspector();
-    this.scheduleRender();
-    showBenchToast(`ADDED PROCEDURAL PLATE: ${meta.name}`);
-  }
-
-  private removeClipping(id: string): void {
-    const idx = this.doc.clippings.findIndex((c) => c.id === id);
-    if (idx < 0) return;
-    this.doc.clippings.splice(idx, 1);
-    this.selection = this.doc.clippings[0]
-      ? { kind: 'clipping', id: this.doc.clippings[0].id }
-      : null;
-    this.renderClippingInspector();
-    this.scheduleRender();
-  }
-
-  private addExtraTextBlock(): void {
-    const tb: TextBlock = {
-      id: createBenchId('txt'),
-      role: 'custom',
-      text: 'EDITION // 2026',
-      x: 0.12,
-      y: 0.46,
-      w: 0.5,
-      fontFamily: CURATED_FONTS[1].family,
-      sizePct: 2.8,
-      weight: 700,
-      italic: false,
-      uppercase: true,
-      trackingEm: 0.1,
-      lineHeight: 1.15,
-      align: 'left',
-      ink: 'paper',
-      knockoutBg: 'primary',
-      knockoutPad: 8,
-      lockedToLayout: false,
-    };
-    this.doc.texts.push(tb);
-    this.selection = { kind: 'text', id: tb.id };
-    this.renderTypographyInspector();
-    this.scheduleRender();
-  }
-
-  /* ==================== BOTTOM PROOF STRIP & CONTACT SHEET ==================== */
-
-  private getVisibleArchivePlates(): ArchivePlateResult[] {
-    return this.archiveSource === 'curated'
-      ? CURATED_PLATES.filter((p) => this.activePackId === 'all' || p.pack === this.activePackId)
-      : this.archiveResults;
-  }
-
-  private renderDrawer(): void {
-    const colors = resolveCoverColors(this.doc);
-    const visiblePlates = this.getVisibleArchivePlates();
-    const isExpanded = this.stripMode === 'expanded';
-    const isCollapsed = this.stripMode === 'collapsed';
-
-    let railHtml = '';
-    if (this.drawerTab === 'archive') {
-      railHtml = visiblePlates
-        .map(
-          (p, idx) => `
-          <button type="button" class="proof-thumb-card" data-strip-plate="${idx}" title="${escapeAttr(`${p.title} — ${p.creator} (${p.license})`)}">
-            <div class="proof-thumb-media"><img src="${escapeAttr(p.thumbUrl)}" alt="${escapeAttr(p.title)}" loading="lazy" crossorigin="anonymous"/></div>
-            <div class="proof-thumb-meta">
-              <div class="proof-thumb-title">${escapeHtml(p.title)}</div>
-              <div class="proof-thumb-sub">${escapeHtml(p.creator)}</div>
-            </div>
-          </button>`
-        )
-        .join('');
-    } else if (this.drawerTab === 'procedural') {
-      railHtml = PROCEDURAL_PLATES.map((p) => {
-        const thumbSvg = buildProceduralPlateSvg({
-          generatorId: p.id,
-          seed: p.defaultSeed,
-          width: isExpanded ? 240 : 140,
-          height: isExpanded ? 300 : 160,
-          complexity: p.defaultComplexity,
-          density: p.defaultDensity,
-          strokeWeight: p.defaultStrokeWeight,
-          primaryInk: colors.ink,
-          spotInk: colors.spot,
-          paper: colors.paper,
-        });
-        return `
-          <button type="button" class="proof-thumb-card" data-strip-proc="${p.id}" title="${escapeAttr(p.tagline)}">
-            <div class="proof-thumb-media">${thumbSvg}</div>
-            <div class="proof-thumb-meta">
-              <div class="proof-thumb-title">${p.name}</div>
-              <div class="proof-thumb-sub">VECTOR · SEEDABLE</div>
-            </div>
-          </button>`;
-      }).join('');
-    } else {
-      railHtml = `
-        <button type="button" class="proof-thumb-card" id="strip-upload-img" style="min-width:118px;padding:10px;gap:4px">
-          <strong style="font-size:10px;color:var(--accent-signal)">IMAGE / SVG ↑</strong>
-          <span style="font-size:9px;color:var(--ink-muted)">UPLOAD OR CTRL+V</span>
-        </button>
-        <button type="button" class="proof-thumb-card" id="strip-upload-font" style="min-width:118px;padding:10px;gap:4px">
-          <strong style="font-size:10px;color:var(--accent-signal)">FONT PACK ↑</strong>
-          <span style="font-size:9px;color:var(--ink-muted)">.TTF / .OTF / .WOFF2</span>
-        </button>
-        ${this.benchAssets
-          .map(
-            (a, i) => `
-          <button type="button" class="proof-thumb-card" data-strip-tray="${i}" style="min-width:136px;padding:10px;gap:4px">
-            <strong style="font-size:9px;color:var(--ink-primary)">${escapeHtml(a.label.slice(0, 22))}</strong>
-            <span style="font-size:8px;color:var(--accent-signal)">${a.kind === 'texture-recipe' ? 'APPLY TEXTURE' : 'ADD PLATE'}</span>
-          </button>`
-          )
-          .join('')}
-      `;
-    }
-
-    const pullLabel = isExpanded
-      ? '▾ TUCK BACK TO STRIP [ESC]'
-      : isCollapsed
-        ? '▲ OPEN PROOF STRIP [A]'
-        : '▲ PULL UP CONTACT SHEET [A]';
-
-    this.proofStripEl.innerHTML = `
-      <div class="proof-pull-bar" id="proof-pull-bar" title="Click to pull up / tuck back the proof drawer">
-        <span class="proof-pull-grip"></span>
-        <span>${pullLabel}</span>
-        <span class="proof-pull-grip"></span>
-      </div>
-      <div class="proof-strip-head">
-        <div class="proof-strip-left">
-          <button type="button" class="strip-tab${this.drawerTab === 'archive' ? ' active' : ''}" data-st-tab="archive">ARCHIVE</button>
-          <button type="button" class="strip-tab${this.drawerTab === 'procedural' ? ' active' : ''}" data-st-tab="procedural">PROCEDURAL</button>
-          <button type="button" class="strip-tab${this.drawerTab === 'bench' ? ' active' : ''}" data-st-tab="bench">BENCH</button>
-          ${
-            this.drawerTab === 'archive'
-              ? `<span class="strip-sep"></span>
-                 <button type="button" class="strip-tab${this.archiveSource === 'curated' ? ' active' : ''}" data-src="curated">CURATED</button>
-                 <button type="button" class="strip-tab${this.archiveSource === 'wikimedia' ? ' active' : ''}" data-src="wikimedia">WIKIMEDIA</button>
-                 <button type="button" class="strip-tab${this.archiveSource === 'aic' ? ' active' : ''}" data-src="aic">AIC</button>
-                 ${
-                   this.archiveSource === 'curated'
-                     ? `<span class="strip-sep"></span>
-                        <button type="button" class="strip-tab${this.activePackId === 'all' ? ' active' : ''}" data-pack="all">ALL</button>
-                        ${CURATED_PACKS.map(
-                          (p) =>
-                            `<button type="button" class="strip-tab${this.activePackId === p.id ? ' active' : ''}" data-pack="${p.id}">${p.label.split(' ')[0]}</button>`
-                        ).join('')}`
-                     : `<form id="strip-search-form" style="display:flex;gap:4px">
-                          <input class="strip-search" id="strip-search-q" type="text" placeholder="woodcut, diagram, skull..." value="${escapeAttr(this.archiveQuery)}" />
-                          <button type="submit" class="strip-tab active">GO</button>
-                        </form>`
-                 }`
-              : ''
-          }
-        </div>
-        <div class="proof-strip-right">
-          <button type="button" class="strip-tab${this.dropTarget === 'cover' ? ' active' : ''}" data-drop-target="cover" title="Clicks place directly onto the cover">→ COVER</button>
-          <button type="button" class="strip-tab${this.dropTarget === 'bench' ? ' active' : ''}" data-drop-target="bench" title="Clicks park cutouts on the dotted pasteboard beside your cover">→ BENCH</button>
-          <button type="button" class="strip-tab" id="btn-strip-collapse" title="${isCollapsed ? 'Show proof strip' : 'Collapse proof strip'}">${isCollapsed ? '▲' : '▾'}</button>
-        </div>
-      </div>
-      <div class="proof-body">
-        ${this.archiveLoading ? `<div class="drawer-note">SEARCHING PUBLIC DOMAIN ARCHIVE...</div>` : ''}
-        ${this.archiveError ? `<div class="drawer-note">${escapeHtml(this.archiveError)}</div>` : ''}
-        <div class="proof-rail" id="proof-rail">${railHtml}</div>
-        <div class="proof-expanded-extras">
-          <div class="ctrl-row">
-            <div class="ctrl-label"><span>PASTE DIRECT IMAGE URL</span></div>
-            <div class="search-row">
-              <input class="field-input" id="paste-url-input" type="url" placeholder="https://... (CORS or via relay)" />
-              <button class="tool-btn" id="btn-add-url" type="button">ADD</button>
-            </div>
-          </div>
-          <div class="ctrl-row">
-            <div class="ctrl-label"><span>OPTIONAL CLOUDFLARE RELAY URL</span></div>
-            <div class="search-row">
-              <input class="field-input" id="relay-url-input" type="url" placeholder="https://your-relay.workers.dev" value="${escapeAttr(getCorsRelayUrl())}" />
-              <button class="tool-btn" id="btn-save-relay" type="button">SET</button>
-            </div>
-          </div>
-        </div>
-      </div>
-    `;
-
-    // Clicking the top pull bar toggles Strip <-> Expanded Contact Sheet (or opens from collapsed)
-    this.proofStripEl.querySelector('#proof-pull-bar')?.addEventListener('click', () => {
-      if (this.stripMode === 'collapsed') this.setStripMode('strip');
-      else if (this.stripMode === 'strip') this.setStripMode('expanded');
-      else this.setStripMode('strip');
-    });
-
-    this.proofStripEl.querySelector('#btn-strip-collapse')?.addEventListener('click', () => {
-      this.setStripMode(this.stripMode === 'collapsed' ? 'strip' : 'collapsed');
-    });
-
-    // Horizontal mouse-wheel scrolling when in 1-row filmstrip mode
-    const rail = this.proofStripEl.querySelector<HTMLElement>('#proof-rail');
-    rail?.addEventListener(
-      'wheel',
-      (ev) => {
-        if (this.stripMode === 'strip' && Math.abs(ev.deltaY) > Math.abs(ev.deltaX)) {
-          ev.preventDefault();
-          rail.scrollLeft += ev.deltaY;
-        }
-      },
-      { passive: false }
-    );
-
-    this.proofStripEl.querySelectorAll<HTMLButtonElement>('[data-st-tab]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        this.drawerTab = btn.dataset.stTab as DrawerTab;
-        if (this.stripMode === 'collapsed') this.stripMode = 'strip';
-        this.proofStripEl.classList.remove('collapsed');
-        if (this.drawerTab === 'bench') void this.refreshBenchAssets();
-        this.renderDrawer();
+  private schedulePersist(): void {
+    this.saveState = 'saving';
+    this.updateHud();
+    if (this.saveTimer !== null) window.clearTimeout(this.saveTimer);
+    this.saveTimer = window.setTimeout(() => {
+      this.saveTimer = null;
+      void saveBoardDoc(this.doc).then(() => {
+        this.saveState = 'saved';
+        this.updateHud();
       });
-    });
-
-    this.proofStripEl.querySelectorAll<HTMLButtonElement>('[data-src]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        this.archiveSource = btn.dataset.src as ArchiveSourceMode;
-        this.archiveError = '';
-        if (this.archiveSource !== 'curated' && this.archiveResults === CURATED_PLATES) {
-          void this.runLiveArchiveSearch(this.archiveQuery || 'engraving diagram');
-        } else {
-          this.renderDrawer();
-        }
-      });
-    });
-
-    this.proofStripEl.querySelectorAll<HTMLButtonElement>('[data-pack]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        this.activePackId = btn.dataset.pack || 'all';
-        this.renderDrawer();
-      });
-    });
-
-    this.proofStripEl.querySelectorAll<HTMLButtonElement>('[data-drop-target]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        this.dropTarget = btn.dataset.dropTarget as 'cover' | 'bench';
-        this.renderDrawer();
-      });
-    });
-
-    this.proofStripEl
-      .querySelector<HTMLFormElement>('#strip-search-form')
-      ?.addEventListener('submit', (ev) => {
-        ev.preventDefault();
-        const q = (this.proofStripEl.querySelector('#strip-search-q') as HTMLInputElement)?.value || '';
-        this.archiveQuery = q;
-        void this.runLiveArchiveSearch(q);
-      });
-
-    this.proofStripEl.querySelectorAll<HTMLButtonElement>('[data-strip-plate]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const item = visiblePlates[Number(btn.dataset.stripPlate)];
-        if (item) this.addArchivePlate(item);
-      });
-    });
-
-    this.proofStripEl.querySelectorAll<HTMLButtonElement>('[data-strip-proc]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        this.addProceduralPlate(btn.dataset.stripProc as ProceduralPlateId);
-      });
-    });
-
-    this.proofStripEl
-      .querySelector('#strip-upload-img')
-      ?.addEventListener('click', () => this.fileInputEl.click());
-    this.proofStripEl
-      .querySelector('#strip-upload-font')
-      ?.addEventListener('click', () => this.fontInputEl.click());
-
-    this.proofStripEl.querySelectorAll<HTMLButtonElement>('[data-strip-tray]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const asset = this.benchAssets[Number(btn.dataset.stripTray)];
-        if (asset) this.applyIncomingBenchAsset(asset);
-      });
-    });
-
-    this.proofStripEl.querySelector('#btn-add-url')?.addEventListener('click', () => {
-      const input = this.proofStripEl.querySelector('#paste-url-input') as HTMLInputElement;
-      const url = input.value.trim();
-      if (!url) return;
-      this.addArchivePlate({
-        id: createBenchId('url'),
-        title: 'EXTERNAL PLATE',
-        creator: 'External URL',
-        url,
-        thumbUrl: url,
-        provider: 'curated',
-        license: 'User Supplied URL',
-      });
-      input.value = '';
-    });
-
-    this.proofStripEl.querySelector('#btn-save-relay')?.addEventListener('click', () => {
-      const input = this.proofStripEl.querySelector('#relay-url-input') as HTMLInputElement;
-      setCorsRelayUrl(input.value);
-      showBenchToast(input.value.trim() ? 'SAVED CLOUDFLARE RELAY URL' : 'CLEARED RELAY URL');
-    });
+    }, 280);
   }
 
-  private async runLiveArchiveSearch(query: string): Promise<void> {
-    this.archiveLoading = true;
-    this.archiveError = '';
+  private renderAll(fitViewport = false): void {
+    this.renderToolbar();
     this.renderDrawer();
-    try {
-      this.archiveResults =
-        this.archiveSource === 'aic'
-          ? await searchAicPublicDomain(query, { printsOnly: true, limit: 24 })
-          : await searchWikimediaCommons(query, { illustrationBias: true, limit: 24 });
-      if (this.archiveResults.length === 0) {
-        this.archiveError = 'No plates found for that query. Try "woodcut", "botanical", or "astronomy".';
-      }
-    } catch {
-      this.archiveError = 'Live search request failed. Check network or switch to Curated packs.';
-      this.archiveResults = [];
-    } finally {
-      this.archiveLoading = false;
-      this.renderDrawer();
-    }
+    this.renderInspector();
+    void this.renderStage(fitViewport);
+    this.updateHud();
   }
 
-  private async refreshBenchAssets(): Promise<void> {
-    this.benchAssets = await listBenchAssets();
-    if (this.drawerTab === 'bench') this.renderDrawer();
-  }
+  /* ==================== STAGE TOOLBAR ==================== */
 
-  /* ==================== RIGHT INSPECTOR ==================== */
+  private renderToolbar(): void {
+    const activeSpec = this.getActiveSpecimen();
+    const hasSpec = Boolean(activeSpec);
+    const themeLabel = this.theme === 'light' ? '◐ DARK' : '◐ LIGHT';
 
-  private renderInspector(): void {
-    this.renderFormatInspector();
-    this.renderClippingInspector();
-    this.renderTypographyInspector();
-    this.renderFinishInspector();
-  }
+    if (this.mode === 'pinboard') {
+      this.toolbarEl.innerHTML = `
+        <div class="stage-toolbar-left">
+          <button class="tool-btn" id="tb-upload" title="Upload local images (PNG/JPG/WEBP/SVG)">+ UPLOAD ↑</button>
+          <button class="tool-btn" id="tb-note" title="Add darkroom index note card">+ NOTE</button>
+          <button class="tool-btn" id="tb-tidy" title="Arrange board items into clean contact-sheet rows">AUTO-TIDY</button>
+          <button class="tool-btn" id="tb-load-json" title="Load .bricoleur.json board">LOAD ↑</button>
+          <button class="tool-btn" id="tb-reset-board" title="Reset board to starter archival specimens">RESET</button>
+        </div>
+        <div class="stage-toolbar-right">
+          <button class="tool-btn signal" id="tb-open-lab" ${hasSpec ? '' : 'disabled'} title="Open selected specimen in Plate Lab (2)">PREP IN LAB →</button>
+          <button class="tool-btn" id="tb-open-tessel" ${hasSpec ? '' : 'disabled'} title="Push active plate &amp; open TESSELATOR">TESSEL ↗</button>
+          <button class="tool-btn" id="tb-open-mimeo" ${hasSpec ? '' : 'disabled'} title="Send active plate to MIMEOGRAPHIST density engine">MIMEO ↗</button>
+          <button class="tool-btn" id="tb-theme" title="Toggle Darkroom / Paper Light UI">${themeLabel}</button>
+        </div>
+      `;
 
-  private renderFormatInspector(): void {
-    this.formatBodyEl.innerHTML = `
-      <div class="seg-row">
-        ${BENCH_FORMATS.map(
-          (f) =>
-            `<button type="button" class="seg-btn${this.doc.formatId === f.id ? ' active' : ''}" data-fmt="${f.id}" title="${f.printNote ?? f.label}">${f.label}</button>`
-        ).join('')}
-      </div>
-      <div class="palette-grid">
-        ${BENCH_PALETTES.filter((p) => p.bg !== null)
-          .map(
-            (pal) => `
-          <button type="button" class="swatch-btn${this.doc.paletteId === pal.id ? ' active' : ''}" data-pal="${pal.id}">
-            <span class="swatch-chip" style="background:${pal.bg};--chip-fg:${pal.previewFg}"></span>
-            <span>${pal.name.split(' / ')[0]}</span>
-          </button>`
-          )
-          .join('')}
-      </div>
-      <div class="ctrl-row">
-        <div class="ctrl-label"><span>MARGIN</span><strong>${this.doc.marginPct.toFixed(1)}%</strong></div>
-        <input type="range" id="rng-margin" min="2" max="12" step="0.5" value="${this.doc.marginPct}" />
-      </div>
-      <label class="toggle-line">
-        <span>EMBED UPLOADED FONTS IN .SVG</span>
-        <input type="checkbox" id="chk-embed-fonts"${this.embedFontsInSvg ? ' checked' : ''} />
-      </label>
-    `;
-
-    this.formatBodyEl.querySelectorAll<HTMLButtonElement>('[data-fmt]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        this.doc.formatId = btn.dataset.fmt as BenchFormatId;
-        this.renderFormatInspector();
-        this.scheduleRender(true);
+      this.q('#tb-upload').addEventListener('click', () => this.fileInputEl.click());
+      this.q('#tb-note').addEventListener('click', () => this.addNoteCard());
+      this.q('#tb-tidy').addEventListener('click', () => this.autoTidyBoard());
+      this.q('#tb-load-json').addEventListener('click', () => this.jsonInputEl.click());
+      this.q('#tb-reset-board').addEventListener('click', () => {
+        if (!window.confirm('Reset pinboard to the 3 starter archival specimens?')) return;
+        this.doc = createStarterBoard();
+        this.selectedId = this.doc.activeSpecimenId;
+        void pruneUnusedBlobs(this.doc);
+        this.schedulePersist();
+        this.renderAll(true);
+        showBenchToast('PINBOARD RESET');
       });
-    });
+      this.q('#tb-open-lab').addEventListener('click', () => this.setMode('lab'));
+    } else {
+      const bgLabels: Record<LabBackdropMode, string> = {
+        checker: 'BG: ALPHA',
+        dark: 'BG: DARK',
+        paper: 'BG: PAPER',
+      };
+      this.toolbarEl.innerHTML = `
+        <div class="stage-toolbar-left">
+          <button class="tool-btn" id="tb-back-board" title="Return to spatial pinboard (1)">← PINBOARD</button>
+          <button class="tool-btn${this.cropMode ? ' active' : ''}" id="tb-crop" ${hasSpec ? '' : 'disabled'} title="Toggle interactive crop frame (K)">CROP [K]</button>
+          <button class="tool-btn${this.splitCompare ? ' active' : ''}" id="tb-split" ${hasSpec ? '' : 'disabled'} title="Compare Raw vs Prepared plate (B)">COMPARE [B]</button>
+          <button class="tool-btn" id="tb-backdrop" title="Cycle preview backdrop (Alpha Checker / Dark / Paper)">${bgLabels[this.labBackdrop]}</button>
+          <button class="tool-btn" id="tb-reset-prep" ${hasSpec ? '' : 'disabled'} title="Reset crop, levels, and treatment">RESET PREP</button>
+        </div>
+        <div class="stage-toolbar-right">
+          <button class="tool-btn signal" id="tb-open-tessel" ${hasSpec ? '' : 'disabled'} title="Push prepared plate &amp; open TESSELATOR">TESSEL ↗</button>
+          <button class="tool-btn" id="tb-open-mimeo" ${hasSpec ? '' : 'disabled'} title="Send prepared plate to MIMEOGRAPHIST (round-trip)">MIMEO ↗</button>
+          <button class="tool-btn" id="tb-theme" title="Toggle Darkroom / Paper Light UI">${themeLabel}</button>
+        </div>
+      `;
 
-    this.formatBodyEl.querySelectorAll<HTMLButtonElement>('[data-pal]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        this.doc.paletteId = btn.dataset.pal as BenchPaletteId;
-        this.renderFormatInspector();
-        this.renderDrawer();
-        this.scheduleRender();
+      this.q('#tb-back-board').addEventListener('click', () => this.setMode('pinboard'));
+      this.q('#tb-crop').addEventListener('click', () => {
+        this.cropMode = !this.cropMode;
+        if (this.cropMode) this.splitCompare = false;
+        this.renderToolbar();
+        void this.renderStage(true);
+        this.renderInspector();
       });
-    });
-
-    this.formatBodyEl.querySelector('#rng-margin')?.addEventListener('input', (ev) => {
-      this.doc.marginPct = Number((ev.target as HTMLInputElement).value);
-      applyLayoutArchetype(this.doc, this.doc.layoutId, false);
-      const strong = this.formatBodyEl.querySelector('.ctrl-label strong');
-      if (strong) strong.textContent = `${this.doc.marginPct.toFixed(1)}%`;
-      this.scheduleRender();
-    });
-
-    this.formatBodyEl.querySelector('#chk-embed-fonts')?.addEventListener('change', (ev) => {
-      this.embedFontsInSvg = (ev.target as HTMLInputElement).checked;
-    });
-  }
-
-  private getSelectedClipping(): ClippingItem | null {
-    if (this.selection?.kind === 'clipping') {
-      return this.doc.clippings.find((c) => c.id === this.selection?.id) ?? null;
+      this.q('#tb-split').addEventListener('click', () => {
+        this.splitCompare = !this.splitCompare;
+        if (this.splitCompare) this.cropMode = false;
+        this.renderToolbar();
+        void this.renderStage();
+      });
+      this.q('#tb-backdrop').addEventListener('click', () => {
+        this.labBackdrop =
+          this.labBackdrop === 'checker' ? 'dark' : this.labBackdrop === 'dark' ? 'paper' : 'checker';
+        this.renderToolbar();
+        void this.renderStage();
+      });
+      this.q('#tb-reset-prep').addEventListener('click', () => {
+        if (!activeSpec) return;
+        activeSpec.prep = createDefaultPrep('ink-lift');
+        this.cropMode = false;
+        this.schedulePersist();
+        this.renderInspector();
+        void this.renderStage(true);
+        showBenchToast('RESET PLATE PREP');
+      });
     }
-    return this.doc.clippings[0] ?? null;
+
+    this.q('#tb-open-tessel').addEventListener('click', () => void this.pushActiveToTesselator(true));
+    this.q('#tb-open-mimeo').addEventListener('click', () => void this.sendActiveToMimeographist());
+    this.q('#tb-theme').addEventListener('click', () => {
+      this.theme = setBenchTheme(this.theme === 'dark' ? 'light' : 'dark', true);
+      this.renderToolbar();
+    });
   }
 
-  private renderClippingInspector(): void {
-    const badge = this.root.querySelector('#badge-clips');
-    if (badge) badge.textContent = `${this.doc.clippings.length}`;
-    const clip = this.getSelectedClipping();
+  /* ==================== STAGE RENDERING ==================== */
 
-    const listHtml = `
-      <div class="layer-list">
-        ${
-          this.doc.clippings.length === 0
-            ? `<div class="drawer-note">No plates on canvas. Pick one from the left <strong>ARCHIVE</strong> or <strong>PROCEDURAL</strong> drawer.</div>`
-            : this.doc.clippings
-                .map(
-                  (c, idx) => `
-              <div class="layer-row${clip?.id === c.id ? ' active' : ''}" data-sel-clip="${c.id}">
-                <span class="layer-row-name">${idx + 1}. ${escapeHtml(c.label)}</span>
-                <div class="layer-row-actions">
-                  <button type="button" class="micro-btn" data-move-clip="${c.id}" data-dir="-1" title="Move backward">↓</button>
-                  <button type="button" class="micro-btn" data-move-clip="${c.id}" data-dir="1" title="Move forward">↑</button>
-                  <button type="button" class="micro-btn" data-del-clip="${c.id}" title="Remove plate">×</button>
-                </div>
-              </div>`
-                )
-                .join('')
-        }
-      </div>
-    `;
+  private async resolveSpecimenImageUrl(spec: SpecimenCard): Promise<string | null> {
+    if (spec.source.kind === 'archive') {
+      return resolveFetchableImageUrl(spec.source.url);
+    }
+    return (await resolveLocalBlobUrl(spec.source.blobId)) ?? getCachedBlobUrl(spec.source.blobId);
+  }
 
-    if (!clip) {
-      this.clippingBodyEl.innerHTML = listHtml;
+  private async loadSpecimenImage(spec: SpecimenCard): Promise<HTMLImageElement> {
+    const url = await this.resolveSpecimenImageUrl(spec);
+    if (!url) throw new Error('Missing specimen source URL');
+    const img = await loadCorsSafeImage(url);
+    if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+      spec.naturalW = img.naturalWidth;
+      spec.naturalH = img.naturalHeight;
+    }
+    return img;
+  }
+
+  private async renderStage(fitAfter = false): Promise<void> {
+    const token = ++this.stageRenderToken;
+    this.surfaceEl.className = `stage-surface mode-${this.mode}`;
+
+    if (this.mode === 'pinboard') {
+      this.renderPinboardStage(token);
+      if (fitAfter) requestAnimationFrame(() => this.viewport.fit());
       return;
     }
 
-    const t = clip.treatment;
-    const isProc = clip.source.kind === 'procedural';
+    await this.renderPlateLabStage(token, fitAfter);
+  }
 
-    this.clippingBodyEl.innerHTML = `
-      ${listHtml}
-      ${
-        isProc
-          ? `
-        <div class="ctrl-row">
-          <div class="ctrl-label"><span>PROCEDURAL SEED</span><strong>${clip.source.kind === 'procedural' ? clip.source.seed : ''}</strong></div>
-          <div class="search-row">
-            <input class="field-input" id="inp-proc-seed" value="${clip.source.kind === 'procedural' ? escapeAttr(clip.source.seed) : ''}" />
-            <button type="button" class="tool-btn" id="btn-proc-roll">ROLL</button>
-          </div>
-        </div>
-        <div class="inline-pair">
-          <div class="ctrl-row">
-            <div class="ctrl-label"><span>COMPLEXITY</span><strong>${clip.source.kind === 'procedural' ? clip.source.complexity : 50}</strong></div>
-            <input type="range" id="rng-proc-comp" min="10" max="100" value="${clip.source.kind === 'procedural' ? clip.source.complexity : 50}" />
-          </div>
-          <div class="ctrl-row">
-            <div class="ctrl-label"><span>DENSITY</span><strong>${clip.source.kind === 'procedural' ? clip.source.density : 50}</strong></div>
-            <input type="range" id="rng-proc-dens" min="10" max="100" value="${clip.source.kind === 'procedural' ? clip.source.density : 50}" />
-          </div>
-        </div>
-        <div class="ctrl-row">
-          <div class="ctrl-label"><span>LINE WEIGHT</span><strong>${clip.source.kind === 'procedural' ? clip.source.strokeWeight.toFixed(1) : '1.4'}px</strong></div>
-          <input type="range" id="rng-proc-sw" min="0.5" max="4" step="0.1" value="${clip.source.kind === 'procedural' ? clip.source.strokeWeight : 1.4}" />
-        </div>`
-          : `
-        <div class="ctrl-row">
-          <div class="ctrl-label"><span>PLATE TREATMENT</span><strong>${t.mode.toUpperCase()}</strong></div>
-          <div class="seg-row cols-4">
-            ${(['original', 'ink-lift', 'duotone', 'mimeo-vector'] as ClippingTreatmentMode[])
-              .map(
-                (m) =>
-                  `<button type="button" class="seg-btn${t.mode === m ? ' active' : ''}" data-treat="${m}">${
-                    m === 'ink-lift' ? 'INK LIFT' : m === 'mimeo-vector' ? 'MIMEO VEC' : m.toUpperCase()
-                  }</button>`
-              )
-              .join('')}
-          </div>
-        </div>
-        ${
-          t.mode === 'ink-lift'
-            ? `<div class="inline-pair">
-                <div class="ctrl-row">
-                  <div class="ctrl-label"><span>PAPER CUT</span><strong>${Math.round(t.inkLiftThreshold * 100)}%</strong></div>
-                  <input type="range" id="rng-lift-th" min="0.1" max="0.95" step="0.02" value="${t.inkLiftThreshold}" />
-                </div>
-                <div class="ctrl-row">
-                  <div class="ctrl-label"><span>EDGE SOFT</span><strong>${Math.round(t.inkLiftSoftness * 100)}%</strong></div>
-                  <input type="range" id="rng-lift-soft" min="0.01" max="0.35" step="0.01" value="${t.inkLiftSoftness}" />
-                </div>
-              </div>`
-            : ''
-        }
-        ${
-          t.mode === 'mimeo-vector'
-            ? `<div class="inline-pair">
-                <select class="field-select" id="sel-mimeo-vec">
-                  <option value="bitmap-dither"${t.mimeoGenerator === 'bitmap-dither' ? ' selected' : ''}>1-BIT DITHER</option>
-                  <option value="halftone-transfer"${t.mimeoGenerator === 'halftone-transfer' ? ' selected' : ''}>HALFTONE DOTS</option>
-                  <option value="photocopy"${t.mimeoGenerator === 'photocopy' ? ' selected' : ''}>PHOTOCOPY</option>
-                </select>
-                <div class="ctrl-row">
-                  <div class="ctrl-label"><span>DETAIL</span><strong>${t.mimeoScale.toFixed(1)}×</strong></div>
-                  <input type="range" id="rng-mvec-scale" min="0.5" max="2.0" step="0.1" value="${t.mimeoScale}" />
-                </div>
-              </div>`
-            : ''
-        }`
-      }
-
-      <div class="inline-pair">
-        <div class="seg-row" style="grid-template-columns:1fr 1fr">
-          <button type="button" class="seg-btn${t.inkTone === 'primary' ? ' active' : ''}" data-clip-ink="primary">PRI INK</button>
-          <button type="button" class="seg-btn${t.inkTone === 'spot' ? ' active' : ''}" data-clip-ink="spot">SPOT INK</button>
-        </div>
-        <div class="seg-row" style="grid-template-columns:1fr 1fr 1fr">
-          <button type="button" class="seg-btn${clip.cropShape === 'rect' ? ' active' : ''}" data-crop="rect">RECT</button>
-          <button type="button" class="seg-btn${clip.cropShape === 'circle' ? ' active' : ''}" data-crop="circle">CIRC</button>
-          <button type="button" class="seg-btn${clip.cropShape === 'raw' ? ' active' : ''}" data-crop="raw">RAW</button>
-        </div>
-      </div>
-
-      <div class="inline-pair">
-        <div class="ctrl-row">
-          <div class="ctrl-label"><span>ZOOM</span><strong>${clip.cropZoom.toFixed(2)}×</strong></div>
-          <input type="range" id="rng-clip-zoom" min="0.6" max="2.6" step="0.05" value="${clip.cropZoom}" />
-        </div>
-        <div class="ctrl-row">
-          <div class="ctrl-label"><span>ROTATE</span><strong>${Math.round(clip.rotation)}°</strong></div>
-          <input type="range" id="rng-clip-rot" min="-180" max="180" step="1" value="${clip.rotation}" />
-        </div>
-      </div>
-
-      <div class="inline-pair">
-        <div class="ctrl-row">
-          <div class="ctrl-label"><span>OPACITY</span><strong>${Math.round(clip.opacity * 100)}%</strong></div>
-          <input type="range" id="rng-clip-op" min="0.1" max="1" step="0.05" value="${clip.opacity}" />
-        </div>
-        <div class="seg-row" style="grid-template-columns:1fr 1fr 1fr;align-self:end">
-          <button type="button" class="seg-btn${clip.flipX ? ' active' : ''}" id="btn-flip-x">FLIP H</button>
-          <button type="button" class="seg-btn${clip.frameBorder ? ' active' : ''}" id="btn-clip-border">FRAME</button>
-          <button type="button" class="seg-btn${t.invertPlate ? ' active' : ''}" id="btn-clip-inv">INV</button>
-        </div>
-      </div>
-
-      <button type="button" class="full-btn" id="btn-send-plate-mimeo">SEND PLATE TO MIMEOGRAPHIST ↗</button>
+  private renderPinboardStage(token: number): void {
+    this.surfaceEl.style.width = `${BOARD_W}px`;
+    this.surfaceEl.style.height = `${BOARD_H}px`;
+    this.surfaceEl.innerHTML = `
+      <div class="mat-corner tl">BRICOLEUR // CUTTING MAT · ${BOARD_W}×${BOARD_H}</div>
+      <div class="mat-corner br">DBL-CLICK PLATE → LAB · SPACE/BG DRAG TO PAN</div>
     `;
 
-    // Bind layer selection, reorder, delete
-    this.clippingBodyEl.querySelectorAll<HTMLElement>('[data-sel-clip]').forEach((row) => {
-      row.addEventListener('click', (ev) => {
-        if ((ev.target as HTMLElement).closest('button')) return;
-        this.selection = { kind: 'clipping', id: row.dataset.selClip! };
-        this.renderClippingInspector();
-        this.renderSelectionOverlay();
-      });
-    });
+    const sorted = [...this.doc.items].sort((a, b) => a.zIndex - b.zIndex);
 
-    this.clippingBodyEl.querySelectorAll<HTMLButtonElement>('[data-del-clip]').forEach((btn) => {
-      btn.addEventListener('click', () => this.removeClipping(btn.dataset.delClip!));
-    });
+    for (const item of sorted) {
+      const card = document.createElement('div');
+      card.className = `board-card${item.id === this.selectedId ? ' selected' : ''}`;
+      card.dataset.itemId = item.id;
+      card.style.left = `${item.x}px`;
+      card.style.top = `${item.y}px`;
+      card.style.width = `${item.w}px`;
+      card.style.height = `${item.h}px`;
+      card.style.zIndex = String(item.zIndex);
 
-    this.clippingBodyEl.querySelectorAll<HTMLButtonElement>('[data-move-clip]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const id = btn.dataset.moveClip!;
-        const dir = Number(btn.dataset.dir);
-        const idx = this.doc.clippings.findIndex((c) => c.id === id);
-        const next = idx + dir;
-        if (idx >= 0 && next >= 0 && next < this.doc.clippings.length) {
-          const [moved] = this.doc.clippings.splice(idx, 1);
-          this.doc.clippings.splice(next, 0, moved);
-          this.renderClippingInspector();
-          this.scheduleRender();
-        }
-      });
-    });
+      if (item.kind === 'specimen') {
+        const modeTag =
+          item.prep.mode === 'ink-lift'
+            ? 'INK LIFT'
+            : item.prep.mode === 'duotone'
+              ? 'DUOTONE'
+              : item.prep.mode === 'mimeo-vec'
+                ? 'MIMEO VEC'
+                : 'RAW';
+        const showAlpha =
+          item.showPrepped && (item.prep.mode === 'ink-lift' || item.prep.mode === 'mimeo-vec');
+        const alphaClass = showAlpha
+          ? isHexLight(resolvePrepColors(item.prep).ink)
+            ? ' checker-bg-dark'
+            : ' checker-bg'
+          : '';
+        const subText =
+          item.source.kind === 'archive'
+            ? item.source.attribution
+            : item.source.kind === 'bench'
+              ? `FROM ${item.source.fromApp.toUpperCase()}`
+              : item.source.name;
 
-    // Procedural controls
-    if (clip.source.kind === 'procedural') {
-      const src = clip.source;
-      this.clippingBodyEl.querySelector('#inp-proc-seed')?.addEventListener('change', (ev) => {
-        src.seed = (ev.target as HTMLInputElement).value.trim().toUpperCase() || randomSeedString();
-        this.scheduleRender();
-      });
-      this.clippingBodyEl.querySelector('#btn-proc-roll')?.addEventListener('click', () => {
-        src.seed = randomSeedString();
-        this.renderClippingInspector();
-        this.scheduleRender();
-      });
-      this.clippingBodyEl.querySelector('#rng-proc-comp')?.addEventListener('input', (ev) => {
-        src.complexity = Number((ev.target as HTMLInputElement).value);
-        this.scheduleRender();
-      });
-      this.clippingBodyEl.querySelector('#rng-proc-dens')?.addEventListener('input', (ev) => {
-        src.density = Number((ev.target as HTMLInputElement).value);
-        this.scheduleRender();
-      });
-      this.clippingBodyEl.querySelector('#rng-proc-sw')?.addEventListener('input', (ev) => {
-        src.strokeWeight = Number((ev.target as HTMLInputElement).value);
-        this.scheduleRender();
-      });
-    } else {
-      this.clippingBodyEl.querySelectorAll<HTMLButtonElement>('[data-treat]').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          t.mode = btn.dataset.treat as ClippingTreatmentMode;
-          this.renderClippingInspector();
-          this.scheduleRender();
+        card.innerHTML = `
+          <div class="card-head">
+            <span class="card-title">${escapeHtml(item.label)}</span>
+            <div class="card-badges">
+              <span class="card-badge${item.showPrepped ? ' signal' : ''}">${item.showPrepped ? modeTag : 'RAW'}</span>
+              <button type="button" class="card-lab-btn" data-open-lab="${item.id}" title="Open in Plate Lab">LAB →</button>
+            </div>
+          </div>
+          <div class="specimen-body${alphaClass}">
+            <img alt="${escapeAttr(item.label)}" />
+          </div>
+          <div class="specimen-foot">
+            <span>${escapeHtml(subText)}</span>
+            <span>${item.naturalW}×${item.naturalH}</span>
+          </div>
+          <div class="resize-handle" title="Drag to resize"></div>
+        `;
+
+        const imgEl = card.querySelector<HTMLImageElement>('img')!;
+        void this.populateSpecimenCardImg(item, imgEl, token);
+
+        card.querySelector<HTMLButtonElement>('[data-open-lab]')?.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          this.selectItem(item.id);
+          this.setMode('lab');
         });
-      });
-      this.clippingBodyEl.querySelector('#rng-lift-th')?.addEventListener('input', (ev) => {
-        t.inkLiftThreshold = Number((ev.target as HTMLInputElement).value);
-        this.scheduleRender();
-      });
-      this.clippingBodyEl.querySelector('#rng-lift-soft')?.addEventListener('input', (ev) => {
-        t.inkLiftSoftness = Number((ev.target as HTMLInputElement).value);
-        this.scheduleRender();
-      });
-      this.clippingBodyEl.querySelector('#sel-mimeo-vec')?.addEventListener('change', (ev) => {
-        t.mimeoGenerator = (ev.target as HTMLSelectElement)
-          .value as typeof t.mimeoGenerator;
-        this.scheduleRender();
-      });
-      this.clippingBodyEl.querySelector('#rng-mvec-scale')?.addEventListener('input', (ev) => {
-        t.mimeoScale = Number((ev.target as HTMLInputElement).value);
-        this.scheduleRender();
-      });
-    }
 
-    // Shared clipping transforms
-    this.clippingBodyEl.querySelectorAll<HTMLButtonElement>('[data-clip-ink]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        t.inkTone = btn.dataset.clipInk as 'primary' | 'spot';
-        this.renderClippingInspector();
-        this.scheduleRender();
-      });
-    });
-    this.clippingBodyEl.querySelectorAll<HTMLButtonElement>('[data-crop]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        clip.cropShape = btn.dataset.crop as ClippingItem['cropShape'];
-        this.renderClippingInspector();
-        this.scheduleRender();
-      });
-    });
-    this.clippingBodyEl.querySelector('#rng-clip-zoom')?.addEventListener('input', (ev) => {
-      clip.cropZoom = Number((ev.target as HTMLInputElement).value);
-      this.scheduleRender();
-    });
-    this.clippingBodyEl.querySelector('#rng-clip-rot')?.addEventListener('input', (ev) => {
-      clip.rotation = Number((ev.target as HTMLInputElement).value);
-      this.scheduleRender();
-    });
-    this.clippingBodyEl.querySelector('#rng-clip-op')?.addEventListener('input', (ev) => {
-      clip.opacity = Number((ev.target as HTMLInputElement).value);
-      this.scheduleRender();
-    });
-    this.clippingBodyEl.querySelector('#btn-flip-x')?.addEventListener('click', () => {
-      clip.flipX = !clip.flipX;
-      this.renderClippingInspector();
-      this.scheduleRender();
-    });
-    this.clippingBodyEl.querySelector('#btn-clip-border')?.addEventListener('click', () => {
-      clip.frameBorder = !clip.frameBorder;
-      this.renderClippingInspector();
-      this.scheduleRender();
-    });
-    this.clippingBodyEl.querySelector('#btn-clip-inv')?.addEventListener('click', () => {
-      t.invertPlate = !t.invertPlate;
-      this.renderClippingInspector();
-      this.scheduleRender();
-    });
-    this.clippingBodyEl.querySelector('#btn-send-plate-mimeo')?.addEventListener('click', () => {
-      void this.sendClippingToMimeographist(clip);
-    });
-  }
-
-  private getSelectedText(): TextBlock | null {
-    if (this.selection?.kind === 'text') {
-      return this.doc.texts.find((t) => t.id === this.selection?.id) ?? null;
-    }
-    return this.doc.texts[0] ?? null;
-  }
-
-  private renderTypographyInspector(): void {
-    const tb = this.getSelectedText();
-    const fonts = getAllFontEntries();
-
-    this.typographyBodyEl.innerHTML = `
-      <div class="chip-row">
-        ${this.doc.texts
-          .map(
-            (t) =>
-              `<button type="button" class="chip-btn${tb?.id === t.id ? ' active' : ''}" data-sel-txt="${t.id}">${t.role.toUpperCase()}</button>`
-          )
-          .join('')}
-      </div>
-      ${
-        tb
-          ? `
-        <textarea class="field-textarea" id="txt-content" placeholder="Enter text...">${escapeHtml(tb.text)}</textarea>
-        <div class="ctrl-row">
-          <div class="ctrl-label"><span>TYPEFACE</span></div>
-          <select class="field-select" id="sel-font">
-            ${fonts
+        card.addEventListener('dblclick', (ev) => {
+          ev.stopPropagation();
+          this.selectItem(item.id);
+          this.setMode('lab');
+        });
+      } else if (item.kind === 'note') {
+        card.classList.add('note-card', `accent-${item.accent}`);
+        card.innerHTML = `
+          <div class="card-head">
+            <span class="card-title">${escapeHtml(item.label)}</span>
+            <span class="card-badge">NOTE</span>
+          </div>
+          <div class="note-body">${escapeHtml(item.body)}</div>
+          <div class="resize-handle" title="Drag to resize"></div>
+        `;
+      } else {
+        card.innerHTML = `
+          <div class="card-head">
+            <span class="card-title">${escapeHtml(item.label)}</span>
+            <span class="card-badge">PALETTE</span>
+          </div>
+          <div class="swatch-grid">
+            ${item.colors
               .map(
-                (f) =>
-                  `<option value="${escapeAttr(f.family)}"${tb.fontFamily === f.family ? ' selected' : ''}>${escapeHtml(f.label)}</option>`
-              )
-              .join('')}
-          </select>
-        </div>
-        <div class="inline-pair">
-          <div class="ctrl-row">
-            <div class="ctrl-label"><span>SIZE</span><strong>${tb.sizePct.toFixed(1)}%</strong></div>
-            <input type="range" id="rng-txt-size" min="1.4" max="18" step="0.2" value="${tb.sizePct}" />
-          </div>
-          <div class="ctrl-row">
-            <div class="ctrl-label"><span>TRACKING</span><strong>${tb.trackingEm.toFixed(2)}em</strong></div>
-            <input type="range" id="rng-txt-track" min="-0.08" max="0.28" step="0.01" value="${tb.trackingEm}" />
-          </div>
-        </div>
-        <div class="inline-pair">
-          <div class="seg-row" style="grid-template-columns:1fr 1fr 1fr">
-            <button type="button" class="seg-btn${tb.align === 'left' ? ' active' : ''}" data-align="left">L</button>
-            <button type="button" class="seg-btn${tb.align === 'center' ? ' active' : ''}" data-align="center">C</button>
-            <button type="button" class="seg-btn${tb.align === 'right' ? ' active' : ''}" data-align="right">R</button>
-          </div>
-          <div class="seg-row" style="grid-template-columns:1fr 1fr 1fr">
-            <button type="button" class="seg-btn${tb.ink === 'primary' ? ' active' : ''}" data-tink="primary">PRI</button>
-            <button type="button" class="seg-btn${tb.ink === 'spot' ? ' active' : ''}" data-tink="spot">SPOT</button>
-            <button type="button" class="seg-btn${tb.ink === 'paper' ? ' active' : ''}" data-tink="paper">PAP</button>
-          </div>
-        </div>
-        <div class="ctrl-row">
-          <div class="ctrl-label"><span>KNOCKOUT STRIP</span></div>
-          <div class="seg-row cols-4">
-            ${(['none', 'primary', 'spot', 'paper'] as const)
-              .map(
-                (bg) =>
-                  `<button type="button" class="seg-btn${tb.knockoutBg === bg ? ' active' : ''}" data-kbg="${bg}">${bg.toUpperCase()}</button>`
+                (hex) => `
+              <div class="swatch-chip" data-copy-hex="${escapeAttr(hex)}" style="background:${escapeAttr(hex)}" title="Click to copy ${escapeAttr(hex)}">
+                <span class="swatch-hex">${escapeHtml(hex)}</span>
+              </div>`
               )
               .join('')}
           </div>
-        </div>
-        <div class="seg-row" style="grid-template-columns:1fr 1fr 1fr">
-          <button type="button" class="seg-btn${tb.uppercase ? ' active' : ''}" id="btn-txt-caps">CAPS</button>
-          <button type="button" class="seg-btn${tb.italic ? ' active' : ''}" id="btn-txt-ital">ITALIC</button>
-          <button type="button" class="seg-btn${tb.weight >= 700 ? ' active' : ''}" id="btn-txt-bold">BOLD</button>
-        </div>`
-          : ''
-      }
-    `;
-
-    this.typographyBodyEl.querySelectorAll<HTMLButtonElement>('[data-sel-txt]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        this.selection = { kind: 'text', id: btn.dataset.selTxt! };
-        this.renderTypographyInspector();
-        this.renderSelectionOverlay();
-      });
-    });
-
-    if (!tb) return;
-
-    this.typographyBodyEl.querySelector('#txt-content')?.addEventListener('input', (ev) => {
-      tb.text = (ev.target as HTMLTextAreaElement).value;
-      this.scheduleRender();
-    });
-    this.typographyBodyEl.querySelector('#sel-font')?.addEventListener('change', (ev) => {
-      tb.fontFamily = (ev.target as HTMLSelectElement).value;
-      this.scheduleRender();
-    });
-    this.typographyBodyEl.querySelector('#rng-txt-size')?.addEventListener('input', (ev) => {
-      tb.sizePct = Number((ev.target as HTMLInputElement).value);
-      this.scheduleRender();
-    });
-    this.typographyBodyEl.querySelector('#rng-txt-track')?.addEventListener('input', (ev) => {
-      tb.trackingEm = Number((ev.target as HTMLInputElement).value);
-      this.scheduleRender();
-    });
-    this.typographyBodyEl.querySelectorAll<HTMLButtonElement>('[data-align]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        tb.align = btn.dataset.align as TextBlock['align'];
-        this.renderTypographyInspector();
-        this.scheduleRender();
-      });
-    });
-    this.typographyBodyEl.querySelectorAll<HTMLButtonElement>('[data-tink]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        tb.ink = btn.dataset.tink as TextBlock['ink'];
-        this.renderTypographyInspector();
-        this.scheduleRender();
-      });
-    });
-    this.typographyBodyEl.querySelectorAll<HTMLButtonElement>('[data-kbg]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        tb.knockoutBg = btn.dataset.kbg as TextBlock['knockoutBg'];
-        this.renderTypographyInspector();
-        this.scheduleRender();
-      });
-    });
-    this.typographyBodyEl.querySelector('#btn-txt-caps')?.addEventListener('click', () => {
-      tb.uppercase = !tb.uppercase;
-      this.renderTypographyInspector();
-      this.scheduleRender();
-    });
-    this.typographyBodyEl.querySelector('#btn-txt-ital')?.addEventListener('click', () => {
-      tb.italic = !tb.italic;
-      this.renderTypographyInspector();
-      this.scheduleRender();
-    });
-    this.typographyBodyEl.querySelector('#btn-txt-bold')?.addEventListener('click', () => {
-      tb.weight = tb.weight >= 700 ? 400 : 800;
-      this.renderTypographyInspector();
-      this.scheduleRender();
-    });
-  }
-
-  private renderFinishInspector(): void {
-    const fin = this.doc.finish;
-    const genName = GENERATOR_MAP[fin.payload.g]?.shortName || fin.payload.g;
-
-    this.finishBodyEl.innerHTML = `
-      <label class="toggle-line">
-        <span>ENABLE LIVE PRINT DECAY</span>
-        <input type="checkbox" id="chk-fin-en"${fin.enabled ? ' checked' : ''} />
-      </label>
-      <div class="ctrl-row">
-        <div class="ctrl-label"><span>QUICK MIMEOGRAPHIST PRESET</span><strong>${genName}</strong></div>
-        <select class="field-select" id="sel-fin-preset">
-          <option value="">CUSTOM / IMPORTED (${fin.payload.s})</option>
-          ${PRESETS.map(
-            (p) =>
-              `<option value="${p.id}"${fin.presetId === p.id ? ' selected' : ''}>${escapeHtml(p.name)}</option>`
-          ).join('')}
-        </select>
-      </div>
-      <div class="inline-pair">
-        <div class="ctrl-row">
-          <div class="ctrl-label"><span>OPACITY</span><strong>${Math.round(fin.opacity * 100)}%</strong></div>
-          <input type="range" id="rng-fin-op" min="0.05" max="1" step="0.05" value="${fin.opacity}" />
-        </div>
-        <div class="ctrl-row">
-          <div class="ctrl-label"><span>SEED</span><strong>${fin.payload.s}</strong></div>
-          <button type="button" class="tool-btn" id="btn-fin-roll" style="justify-content:center">ROLL SEED</button>
-        </div>
-      </div>
-      <div class="seg-row" style="grid-template-columns:1fr 1fr 1fr">
-        ${(['multiply', 'screen', 'normal'] as const)
-          .map(
-            (b) =>
-              `<button type="button" class="seg-btn${fin.blendMode === b ? ' active' : ''}" data-fblend="${b}">${b.toUpperCase()}</button>`
-          )
-          .join('')}
-      </div>
-      <button type="button" class="full-btn" id="btn-tune-mimeo">TUNE IN MIMEOGRAPHIST ↗</button>
-    `;
-
-    this.finishBodyEl.querySelector('#chk-fin-en')?.addEventListener('change', (ev) => {
-      fin.enabled = (ev.target as HTMLInputElement).checked;
-      this.scheduleRender();
-    });
-    this.finishBodyEl.querySelector('#sel-fin-preset')?.addEventListener('change', (ev) => {
-      const pid = (ev.target as HTMLSelectElement).value;
-      if (!pid) return;
-      fin.presetId = pid;
-      fin.payload = makePresetPayload(pid);
-      fin.enabled = true;
-      this.renderFinishInspector();
-      this.scheduleRender();
-    });
-    this.finishBodyEl.querySelector('#rng-fin-op')?.addEventListener('input', (ev) => {
-      fin.opacity = Number((ev.target as HTMLInputElement).value);
-      this.scheduleRender();
-    });
-    this.finishBodyEl.querySelector('#btn-fin-roll')?.addEventListener('click', () => {
-      fin.payload = { ...fin.payload, s: randomSeedString() };
-      this.renderFinishInspector();
-      this.scheduleRender();
-    });
-    this.finishBodyEl.querySelectorAll<HTMLButtonElement>('[data-fblend]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        fin.blendMode = btn.dataset.fblend as typeof fin.blendMode;
-        this.renderFinishInspector();
-        this.scheduleRender();
-      });
-    });
-    this.finishBodyEl.querySelector('#btn-tune-mimeo')?.addEventListener('click', () => {
-      void this.openCoverInMimeographist();
-    });
-  }
-
-  /* ==================== LIVE RENDER & DIRECT CANVAS HANDLES ==================== */
-
-  private scheduleRender(fitAfter = false): void {
-    if (this.renderScheduled) return;
-    this.renderScheduled = true;
-    requestAnimationFrame(() => {
-      this.renderScheduled = false;
-      void this.renderCover(fitAfter);
-    });
-  }
-
-  private async renderCover(fitAfter = false): Promise<void> {
-    const token = ++this.renderToken;
-    const { width, height } = getDocDimensions(this.doc);
-    this.artboardSurfaceEl.style.width = `${width}px`;
-    this.artboardSurfaceEl.style.height = `${height}px`;
-
-    const result = await buildCoverSvg(this.doc, {
-      embedCustomFonts: false,
-      usePhysicalUnits: false,
-      rasterMaxDim: 900,
-    });
-    if (token !== this.renderToken) return;
-
-    this.lastSvg = result.svg;
-    this.artboardSvgHostEl.innerHTML = this.lastSvg;
-    this.hudDimEl.textContent = `${width}×${height}`;
-    this.hudCountEl.textContent = String(this.doc.clippings.length);
-    this.hudFinishEl.textContent = this.doc.finish.enabled
-      ? `${GENERATOR_MAP[this.doc.finish.payload.g]?.shortName ?? 'CUSTOM'} · ${this.doc.finish.payload.s}`
-      : 'OFF';
-
-    this.renderSelectionOverlay();
-    if (fitAfter) {
-      requestAnimationFrame(() => this.viewport.fit());
-    }
-  }
-
-  private renderSelectionOverlay(): void {
-    const { width, height } = getDocDimensions(this.doc);
-    this.artboardOverlayEl.innerHTML = '';
-
-    // Clipping drag & resize boxes (supports live Pasteboard parking outside the artboard!)
-    const colors = resolveCoverColors(this.doc);
-    for (const clip of this.doc.clippings) {
-      const box = document.createElement('div');
-      const isSel = this.selection?.kind === 'clipping' && this.selection.id === clip.id;
-      const isOutsideArtboard =
-        clip.x + clip.w <= 0.01 || clip.x >= 0.99 || clip.y + clip.h <= 0.01 || clip.y >= 0.99;
-      box.className = `canvas-box${isSel ? ' selected' : ''}${isOutsideArtboard ? ' on-bench' : ''}`;
-      box.style.left = `${clip.x * width}px`;
-      box.style.top = `${clip.y * height}px`;
-      box.style.width = `${clip.w * width}px`;
-      box.style.height = `${clip.h * height}px`;
-
-      let benchPreviewHtml = '';
-      if (isOutsideArtboard) {
-        if (clip.source.kind === 'procedural') {
-          const previewSvg = buildProceduralPlateSvg({
-            generatorId: clip.source.generatorId,
-            seed: clip.source.seed,
-            width: 200,
-            height: 220,
-            complexity: clip.source.complexity,
-            density: clip.source.density,
-            strokeWeight: clip.source.strokeWeight,
-            primaryInk: colors.ink,
-            spotInk: colors.spot,
-            paper: colors.paper,
+          <div class="resize-handle" title="Drag to resize"></div>
+        `;
+        card.querySelectorAll<HTMLElement>('[data-copy-hex]').forEach((chip) => {
+          chip.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            const hex = chip.dataset.copyHex || '';
+            void copyTextToClipboard(hex).then((ok) =>
+              showBenchToast(ok ? `COPIED ${hex}` : 'COPY FAILED')
+            );
           });
-          benchPreviewHtml = `<div class="canvas-box-bench-preview">${previewSvg}</div>`;
-        } else {
-          const srcUrl =
-            clip.source.kind === 'archive'
-              ? clip.source.thumbUrl || clip.source.url
-              : clip.source.objectUrl;
-          benchPreviewHtml = `<div class="canvas-box-bench-preview"><img src="${escapeAttr(srcUrl)}" crossorigin="anonymous" alt=""/></div>`;
-        }
+        });
       }
 
-      const tagPrefix = isOutsideArtboard ? 'BENCH' : 'PLATE';
-      box.innerHTML = `${benchPreviewHtml}<span class="canvas-box-tag">${tagPrefix} · ${escapeHtml(clip.label.slice(0, 18))}</span><span class="resize-handle"></span>`;
-
-      this.bindBoxDrag(box, {
-        onSelect: () => {
-          this.selection = { kind: 'clipping', id: clip.id };
-          this.renderClippingInspector();
-          this.renderSelectionOverlay();
-        },
-        onMove: (dxPx, dyPx) => {
-          clip.lockedToLayout = false;
-          clip.x = clampRange(clip.x + dxPx / width, -0.95, 1.45);
-          clip.y = clampRange(clip.y + dyPx / height, -0.45, 1.15);
-          this.scheduleRender();
-        },
-        onResize: (dxPx, dyPx) => {
-          clip.lockedToLayout = false;
-          clip.w = clampRange(clip.w + dxPx / width, 0.08, 1.4);
-          clip.h = clampRange(clip.h + dyPx / height, 0.08, 1.4);
-          this.scheduleRender();
-        },
-      });
-      this.artboardOverlayEl.appendChild(box);
-    }
-
-    // Typography drag & width-resize boxes
-    for (const tb of this.doc.texts) {
-      if (!tb.text.trim()) continue;
-      const b = getTextBlockBoundsPx(tb, width, height);
-      const box = document.createElement('div');
-      const isSel = this.selection?.kind === 'text' && this.selection.id === tb.id;
-      box.className = `canvas-box${isSel ? ' selected' : ''}`;
-      box.style.left = `${b.x}px`;
-      box.style.top = `${b.y}px`;
-      box.style.width = `${b.w}px`;
-      box.style.height = `${b.h}px`;
-      box.innerHTML = `<span class="canvas-box-tag">TYPE · ${tb.role.toUpperCase()}</span><span class="resize-handle"></span>`;
-
-      this.bindBoxDrag(box, {
-        onSelect: () => {
-          this.selection = { kind: 'text', id: tb.id };
-          this.renderTypographyInspector();
-          this.renderSelectionOverlay();
-        },
-        onMove: (dxPx, dyPx) => {
-          tb.lockedToLayout = false;
-          tb.x = clampRange(tb.x + dxPx / width, 0, 0.92);
-          tb.y = clampRange(tb.y + dyPx / height, 0, 0.95);
-          this.scheduleRender();
-        },
-        onResize: (dxPx) => {
-          tb.lockedToLayout = false;
-          tb.w = clampRange(tb.w + dxPx / width, 0.14, 1);
-          this.scheduleRender();
-        },
-      });
-      this.artboardOverlayEl.appendChild(box);
+      this.bindCardDrag(card, item);
+      this.surfaceEl.appendChild(card);
     }
   }
 
-  private bindBoxDrag(
-    box: HTMLElement,
-    handlers: {
-      onSelect: () => void;
-      onMove: (dxPx: number, dyPx: number) => void;
-      onResize: (dxPx: number, dyPx: number) => void;
+  private async populateSpecimenCardImg(
+    spec: SpecimenCard,
+    imgEl: HTMLImageElement,
+    token: number
+  ): Promise<void> {
+    try {
+      // Fast initial raw thumb if archive and raw preview
+      if (!spec.showPrepped && spec.source.kind === 'archive' && spec.source.thumbUrl) {
+        imgEl.src = resolveFetchableImageUrl(spec.source.thumbUrl);
+      }
+      const loaded = await this.loadSpecimenImage(spec);
+      if (token !== this.stageRenderToken) return;
+      if (spec.showPrepped) {
+        const res = renderPreparedPlatePreview(loaded, spec.prep, spec.label, 640);
+        if (token !== this.stageRenderToken) return;
+        imgEl.src = res.dataUrl;
+      } else {
+        imgEl.src = loaded.src;
+      }
+    } catch {
+      if (spec.source.kind === 'archive' && spec.source.thumbUrl) {
+        imgEl.src = resolveFetchableImageUrl(spec.source.thumbUrl);
+      }
     }
-  ): void {
-    box.addEventListener('pointerdown', (ev) => {
+  }
+
+  private renderStageSelectionState(): void {
+    if (this.mode !== 'pinboard') return;
+    this.surfaceEl.querySelectorAll<HTMLElement>('.board-card').forEach((el) => {
+      el.classList.toggle('selected', el.dataset.itemId === this.selectedId);
+    });
+  }
+
+  private bindCardDrag(card: HTMLElement, item: BoardItem): void {
+    card.addEventListener('pointerdown', (ev) => {
       if (ev.button !== 0) return;
+      const target = ev.target as HTMLElement;
+      if (target.closest('button') || target.closest('[data-copy-hex]')) return;
       ev.stopPropagation();
-      const isResize = (ev.target as HTMLElement).classList.contains('resize-handle');
-      handlers.onSelect();
+
+      const isResize = target.classList.contains('resize-handle');
+      item.zIndex = this.getNextZIndex();
+      card.style.zIndex = String(item.zIndex);
+      this.selectItem(item.id);
 
       let lastX = ev.clientX;
       let lastY = ev.clientY;
+      const aspect = item.w / Math.max(40, item.h);
 
       const onMove = (me: PointerEvent) => {
         const zoom = this.viewport.getState().zoom || 1;
@@ -1889,13 +856,29 @@ export class BricoleurStudio {
         const dy = (me.clientY - lastY) / zoom;
         lastX = me.clientX;
         lastY = me.clientY;
-        if (isResize) handlers.onResize(dx, dy);
-        else handlers.onMove(dx, dy);
+
+        if (isResize) {
+          if (item.kind === 'specimen' && !me.shiftKey) {
+            item.w = clampRange(Math.round(item.w + dx), 160, 1200);
+            item.h = clampRange(Math.round(item.w / aspect), 140, 1200);
+          } else {
+            item.w = clampRange(Math.round(item.w + dx), 160, 1200);
+            item.h = clampRange(Math.round(item.h + dy), 110, 1200);
+          }
+          card.style.width = `${item.w}px`;
+          card.style.height = `${item.h}px`;
+        } else {
+          item.x = clampRange(Math.round(item.x + dx), -200, BOARD_W - 80);
+          item.y = clampRange(Math.round(item.y + dy), -120, BOARD_H - 80);
+          card.style.left = `${item.x}px`;
+          card.style.top = `${item.y}px`;
+        }
       };
 
       const onUp = () => {
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', onUp);
+        this.schedulePersist();
       };
 
       window.addEventListener('pointermove', onMove);
@@ -1903,167 +886,2094 @@ export class BricoleurStudio {
     });
   }
 
-  /* ==================== BRUTALBENCH TWO-WAY HANDOFF ==================== */
+  private async renderPlateLabStage(token: number, fitAfter = false): Promise<void> {
+    const spec = this.getActiveSpecimen();
+    if (!spec) {
+      this.labDocSize = { width: 520, height: 320 };
+      this.surfaceEl.style.width = '520px';
+      this.surfaceEl.style.height = '320px';
+      this.surfaceEl.innerHTML = `
+        <div class="lab-empty">
+          <strong>NO SPECIMEN SELECTED</strong>
+          Pick an archival plate from the Foraging Strip below, drop an image, or press Ctrl+V to paste from your clipboard.
+        </div>
+      `;
+      if (fitAfter) requestAnimationFrame(() => this.viewport.fit());
+      return;
+    }
 
-  private async initBenchHandoff(): Promise<void> {
-    const hashParams = parseBenchHashParams(window.location.hash);
+    try {
+      const img = await this.loadSpecimenImage(spec);
+      if (token !== this.stageRenderToken) return;
 
-    if (hashParams.tex) {
-      const decoded = decodeStateFromHash(`#s=${hashParams.tex}`);
-      if (decoded) {
-        this.applyTexturePayload(decoded, 'MIMEOGRAPHIST LINK');
+      const colors = resolvePrepColors(spec.prep);
+      const maxStageEdge = 820;
+
+      if (this.cropMode) {
+        const oriented = renderOrientedSourceCanvas(img, spec.prep, 1200);
+        const aspect = oriented.width / Math.max(1, oriented.height);
+        const stageW = aspect >= 1 ? maxStageEdge : Math.round(maxStageEdge * aspect);
+        const stageH = aspect >= 1 ? Math.round(maxStageEdge / aspect) : maxStageEdge;
+        this.labDocSize = { width: stageW, height: stageH };
+        this.surfaceEl.style.width = `${stageW}px`;
+        this.surfaceEl.style.height = `${stageH}px`;
+
+        const c = spec.prep.crop;
+        this.surfaceEl.innerHTML = `
+          <div class="lab-frame bg-dark">
+            <img class="lab-img" src="${oriented.toDataURL('image/png')}" alt="Crop source" />
+            <div class="crop-overlay" id="crop-overlay">
+              <div class="crop-box" id="crop-box" style="left:${(c.x * 100).toFixed(2)}%;top:${(c.y * 100).toFixed(2)}%;width:${(c.w * 100).toFixed(2)}%;height:${(c.h * 100).toFixed(2)}%">
+                <div class="crop-grid"></div>
+                <div class="crop-handle nw" data-crop-h="nw"></div>
+                <div class="crop-handle ne" data-crop-h="ne"></div>
+                <div class="crop-handle sw" data-crop-h="sw"></div>
+                <div class="crop-handle se" data-crop-h="se"></div>
+              </div>
+            </div>
+          </div>
+        `;
+        this.bindCropOverlay(spec, oriented.width, oriented.height);
+      } else {
+        const prepared = renderPreparedPlatePreview(img, spec.prep, spec.label, 1100);
+        if (token !== this.stageRenderToken) return;
+
+        const aspect = prepared.width / Math.max(1, prepared.height);
+        const stageW = aspect >= 1 ? maxStageEdge : Math.round(maxStageEdge * aspect);
+        const stageH = aspect >= 1 ? Math.round(maxStageEdge / aspect) : maxStageEdge;
+        this.labDocSize = { width: stageW, height: stageH };
+        this.surfaceEl.style.width = `${stageW}px`;
+        this.surfaceEl.style.height = `${stageH}px`;
+
+        const bgClass =
+          this.labBackdrop === 'checker'
+            ? isHexLight(colors.ink)
+              ? 'checker-bg-dark'
+              : 'checker-bg'
+            : this.labBackdrop === 'dark'
+              ? 'bg-dark'
+              : 'bg-paper';
+
+        let beforeMarkup = '';
+        if (this.splitCompare) {
+          const rawPrep = {
+            ...clonePrep(spec.prep),
+            mode: 'original' as const,
+            invert: false,
+            despeckle: false,
+            blackPoint: 0,
+            whitePoint: 1,
+            gamma: 1,
+          };
+          const rawPreview = renderPreparedPlatePreview(img, rawPrep, spec.label, 1100);
+          beforeMarkup = `
+            <div class="lab-before-wrap" id="lab-before-wrap" style="clip-path:inset(0 ${(100 - this.splitPct).toFixed(2)}% 0 0)">
+              <img class="lab-img" src="${rawPreview.dataUrl}" alt="Raw source" />
+            </div>
+            <div class="lab-split-tag left">RAW</div>
+            <div class="lab-split-tag right">${spec.prep.mode.toUpperCase()}</div>
+            <div class="lab-split-line" id="lab-split-line" style="left:${this.splitPct.toFixed(2)}%">
+              <div class="lab-split-knob">⇄</div>
+            </div>
+          `;
+        }
+
+        this.surfaceEl.innerHTML = `
+          <div class="lab-frame ${bgClass}" style="--lab-paper-bg:${colors.paper}">
+            <img class="lab-img" src="${prepared.dataUrl}" alt="${escapeAttr(spec.label)}" />
+            ${beforeMarkup}
+          </div>
+        `;
+
+        if (this.splitCompare) {
+          this.bindSplitCompareDrag();
+        }
       }
+
+      this.updateHud(spec);
+      if (fitAfter) requestAnimationFrame(() => this.viewport.fit());
+    } catch {
+      this.labDocSize = { width: 520, height: 300 };
+      this.surfaceEl.style.width = '520px';
+      this.surfaceEl.style.height = '300px';
+      this.surfaceEl.innerHTML = `
+        <div class="lab-empty">
+          <strong>COULD NOT LOAD SPECIMEN IMAGE</strong>
+          Check CORS access or configure a Cloudflare Worker relay URL under <b>URL / RELAY</b> in the Foraging Strip.
+        </div>
+      `;
+      if (fitAfter) requestAnimationFrame(() => this.viewport.fit());
+    }
+  }
+
+  private bindSplitCompareDrag(): void {
+    const line = this.surfaceEl.querySelector<HTMLElement>('#lab-split-line');
+    const beforeWrap = this.surfaceEl.querySelector<HTMLElement>('#lab-before-wrap');
+    const frame = this.surfaceEl.querySelector<HTMLElement>('.lab-frame');
+    if (!line || !beforeWrap || !frame) return;
+
+    line.addEventListener('pointerdown', (ev) => {
+      if (ev.button !== 0) return;
+      ev.stopPropagation();
+      const onMove = (me: PointerEvent) => {
+        const rect = frame.getBoundingClientRect();
+        const pct = clampRange(((me.clientX - rect.left) / Math.max(1, rect.width)) * 100, 2, 98);
+        this.splitPct = pct;
+        line.style.left = `${pct.toFixed(2)}%`;
+        beforeWrap.style.clipPath = `inset(0 ${(100 - pct).toFixed(2)}% 0 0)`;
+      };
+      const onUp = () => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+      };
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+    });
+  }
+
+  private bindCropOverlay(spec: SpecimenCard, orientedW: number, orientedH: number): void {
+    const overlay = this.surfaceEl.querySelector<HTMLElement>('#crop-overlay');
+    const box = this.surfaceEl.querySelector<HTMLElement>('#crop-box');
+    if (!overlay || !box) return;
+
+    box.addEventListener('pointerdown', (ev) => {
+      if (ev.button !== 0) return;
+      ev.stopPropagation();
+      const handle = (ev.target as HTMLElement).dataset.cropH as
+        | 'nw'
+        | 'ne'
+        | 'sw'
+        | 'se'
+        | undefined;
+      const rect = overlay.getBoundingClientRect();
+      const startX = ev.clientX;
+      const startY = ev.clientY;
+      const init = { ...spec.prep.crop };
+      const ratio = getAspectRatioNumber(spec.prep.aspect);
+      const imgAspect = orientedW / Math.max(1, orientedH);
+      const normRatio = ratio ? ratio / imgAspect : null;
+
+      const onMove = (me: PointerEvent) => {
+        const dx = (me.clientX - startX) / Math.max(1, rect.width);
+        const dy = (me.clientY - startY) / Math.max(1, rect.height);
+        const minSize = 0.08;
+
+        let nx = init.x;
+        let ny = init.y;
+        let nw = init.w;
+        let nh = init.h;
+
+        if (!handle) {
+          nx = clampRange(init.x + dx, 0, 1 - init.w);
+          ny = clampRange(init.y + dy, 0, 1 - init.h);
+        } else {
+          if (handle === 'se') {
+            nw = clampRange(init.w + dx, minSize, 1 - init.x);
+            nh = normRatio ? nw / normRatio : clampRange(init.h + dy, minSize, 1 - init.y);
+            if (ny + nh > 1) {
+              nh = 1 - ny;
+              if (normRatio) nw = nh * normRatio;
+            }
+          } else if (handle === 'sw') {
+            const right = init.x + init.w;
+            nx = clampRange(init.x + dx, 0, right - minSize);
+            nw = right - nx;
+            nh = normRatio ? nw / normRatio : clampRange(init.h + dy, minSize, 1 - init.y);
+            if (ny + nh > 1) {
+              nh = 1 - ny;
+              if (normRatio) {
+                nw = nh * normRatio;
+                nx = right - nw;
+              }
+            }
+          } else if (handle === 'ne') {
+            const bottom = init.y + init.h;
+            nw = clampRange(init.w + dx, minSize, 1 - init.x);
+            nh = normRatio ? nw / normRatio : clampRange(init.h - dy, minSize, bottom);
+            ny = bottom - nh;
+            if (ny < 0) {
+              ny = 0;
+              nh = bottom;
+              if (normRatio) nw = nh * normRatio;
+            }
+          } else if (handle === 'nw') {
+            const right = init.x + init.w;
+            const bottom = init.y + init.h;
+            nx = clampRange(init.x + dx, 0, right - minSize);
+            nw = right - nx;
+            nh = normRatio ? nw / normRatio : clampRange(init.h - dy, minSize, bottom);
+            ny = bottom - nh;
+            if (ny < 0) {
+              ny = 0;
+              nh = bottom;
+              if (normRatio) {
+                nw = nh * normRatio;
+                nx = right - nw;
+              }
+            }
+          }
+        }
+
+        spec.prep.crop = {
+          x: Number(clampRange(nx, 0, 1 - minSize).toFixed(4)),
+          y: Number(clampRange(ny, 0, 1 - minSize).toFixed(4)),
+          w: Number(clampRange(nw, minSize, 1).toFixed(4)),
+          h: Number(clampRange(nh, minSize, 1).toFixed(4)),
+        };
+
+        box.style.left = `${(spec.prep.crop.x * 100).toFixed(2)}%`;
+        box.style.top = `${(spec.prep.crop.y * 100).toFixed(2)}%`;
+        box.style.width = `${(spec.prep.crop.w * 100).toFixed(2)}%`;
+        box.style.height = `${(spec.prep.crop.h * 100).toFixed(2)}%`;
+      };
+
+      const onUp = () => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        this.schedulePersist();
+        this.updateHud(spec);
+      };
+
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+    });
+  }
+
+  /* ==================== PULL-UP FORAGING DRAWER ==================== */
+
+  private setStripMode(next: 'collapsed' | 'strip' | 'expanded'): void {
+    const prev = this.stripMode;
+    this.stripMode = next;
+    this.proofStripEl.classList.toggle('collapsed', next === 'collapsed');
+    this.proofStripEl.classList.toggle('expanded', next === 'expanded');
+    if (next !== 'collapsed' && this.drawerTab === 'bus') {
+      void this.refreshBenchAssets();
+    }
+    this.renderDrawer();
+    if (prev === 'collapsed' || next === 'collapsed') {
+      requestAnimationFrame(() => this.viewport.fit());
+    }
+  }
+
+  private renderDrawer(): void {
+    const isExp = this.stripMode === 'expanded';
+    const isCol = this.stripMode === 'collapsed';
+    const relayConfigured = hasCorsRelay();
+    const clickHint = this.mode === 'lab' ? 'CLICK TO OPEN IN LAB' : 'CLICK TO PIN ON BOARD';
+
+    let bodyHtml = '';
+
+    const renderPlateCard = (
+      p: ArchivePlateResult,
+      sourceAttr: 'curated' | 'forage' | 'aic',
+      corpusTag: string
+    ) => `
+      <div class="proof-thumb-card" role="button" tabindex="0" data-plate-src="${sourceAttr}" data-plate-id="${escapeAttr(p.id)}" title="${escapeAttr(p.title)} — ${escapeAttr(p.creator)}">
+        <div class="proof-thumb-media">
+          <img src="${escapeAttr(sourceAttr === 'aic' ? resolveFetchableImageUrl(p.thumbUrl) : p.thumbUrl)}" alt="${escapeAttr(p.title)}" loading="lazy" crossorigin="anonymous" />
+          <span class="proof-corpus-tag">${escapeHtml(corpusTag)}</span>
+          <div class="proof-card-actions">
+            <button type="button" class="proof-action-btn primary" data-act-pin="${escapeAttr(p.id)}" data-act-src="${sourceAttr}" title="Pin specimen to board">+ PIN</button>
+            <button type="button" class="proof-action-btn" data-act-lab="${escapeAttr(p.id)}" data-act-src="${sourceAttr}" title="Open directly in Plate Lab">LAB →</button>
+            ${
+              p.bookQuery
+                ? `<button type="button" class="proof-action-btn" data-act-book="${escapeAttr(p.id)}" title="Find sibling plates from the same book">BOOK</button>`
+                : ''
+            }
+          </div>
+        </div>
+        <div class="proof-thumb-meta">
+          <div class="proof-thumb-title">${escapeHtml(p.title)}</div>
+          <div class="proof-thumb-sub">${escapeHtml(p.date ? `${p.date} · ${p.creator}` : p.creator)}</div>
+        </div>
+      </div>`;
+
+    if (this.drawerTab === 'forage') {
+      const corpusLabel =
+        this.forageCorpus === 'ia-books'
+          ? 'IA BOOKS'
+          : this.forageCorpus === 'wellcome'
+            ? 'WELLCOME'
+            : 'COMMONS';
+      const corpusBadge =
+        this.forageCorpus === 'ia-books'
+          ? 'IA'
+          : this.forageCorpus === 'wellcome'
+            ? 'WLC'
+            : 'WIKI';
+
+      const cardsHtml = this.forageLoading
+        ? `<div class="drawer-note">FORAGING ${corpusLabel} (CORS-CLEAN PUBLIC DOMAIN)...</div>`
+        : this.forageError
+          ? `<div class="drawer-note">${escapeHtml(this.forageError)}</div>`
+          : this.forageResults.length === 0
+            ? `<div class="drawer-note">No matching plates found in ${corpusLabel}. Try another term, clear orientation filter, or click <b>SHUFFLE</b>.</div>`
+            : `${this.forageResults
+                .map((p) => renderPlateCard(p, 'forage', corpusBadge))
+                .join('')}${
+                this.forageHasMore
+                  ? `<button type="button" class="proof-load-more-rail" id="btn-more-rail" ${this.forageLoadingMore ? 'disabled' : ''}>${this.forageLoadingMore ? 'LOADING…' : 'LOAD\nMORE +'}</button>`
+                  : ''
+              }`;
+
+      const bookBanner = this.activeBookFilter
+        ? `<div class="book-filter-banner">
+             <span>SAME BOOK: <strong>${escapeHtml(this.activeBookFilter.title)}</strong></span>
+             <button type="button" class="micro-btn" id="btn-clear-book">× CLEAR BOOK</button>
+           </div>`
+        : '';
+
+      const totalTag = this.forageTotalHits
+        ? `${this.forageTotalHits.toLocaleString()} IN CORPUS · `
+        : '';
+
+      bodyHtml = `
+        <div class="forage-subbar">
+          <div class="chip-row">
+            ${FORAGE_SUBJECT_CHIPS.map(
+              (q) =>
+                `<button type="button" class="chip-btn${this.forageQuery.toLowerCase() === q ? ' active' : ''}" data-quick-forage="${escapeAttr(q)}">${escapeHtml(q)}</button>`
+            ).join('')}
+          </div>
+          <div style="font-size:9px;color:var(--ink-muted);letter-spacing:0.08em">
+            ${totalTag}SHOWING <strong style="color:var(--ink-primary)">${this.forageResults.length}</strong> PLATES
+          </div>
+        </div>
+        ${bookBanner}
+        <div class="proof-rail">${cardsHtml}</div>
+        ${
+          this.forageHasMore && !this.forageLoading
+            ? `<div class="proof-load-more-sheet">
+                 <button type="button" id="btn-more-sheet" ${this.forageLoadingMore ? 'disabled' : ''}>
+                   ${this.forageLoadingMore ? 'FORAGING MORE PLATES…' : 'LOAD MORE PLATES (+)'}
+                 </button>
+               </div>`
+            : ''
+        }
+      `;
+    } else if (this.drawerTab === 'curated') {
+      const plates =
+        this.activePackId === 'all'
+          ? CURATED_PLATES
+          : CURATED_PLATES.filter((p) => p.pack === this.activePackId);
+
+      bodyHtml = `
+        <div class="proof-rail">
+          ${plates.map((p) => renderPlateCard(p, 'curated', 'CUR')).join('')}
+        </div>
+      `;
+    } else if (this.drawerTab === 'relay') {
+      const aicRail = relayConfigured
+        ? this.aicLoading
+          ? `<div class="drawer-note">SEARCHING ART INSTITUTE OF CHICAGO (VIA RELAY)...</div>`
+          : this.aicError
+            ? `<div class="drawer-note">${escapeHtml(this.aicError)}</div>`
+            : this.aicResults.length === 0
+              ? `<div class="drawer-note">Relay active. Search AIC CC0 Prints &amp; Drawings above.</div>`
+              : this.aicResults.map((p) => renderPlateCard(p, 'aic', 'AIC')).join('')
+        : `<div class="drawer-note">AIC IIIF blocks direct browser fetches (HTTP 403). Deploy <code>worker/cors-relay.ts</code> and paste your Worker URL to unlock live AIC / Met / Cleveland foraging.</div>`;
+
+      bodyHtml = `
+        <div class="drawer-inline-form">
+          <div class="drawer-box">
+            <div class="drawer-box-title">DIRECT IMAGE URL IMPORT</div>
+            <div class="search-row">
+              <input type="url" class="field-input" id="input-direct-url" placeholder="https://upload.wikimedia.org/... or CORS-enabled URL" />
+              <button type="button" class="tool-btn signal" id="btn-import-url">PIN</button>
+            </div>
+          </div>
+          <div class="drawer-box">
+            <div class="drawer-box-title">OPTIONAL CORS RELAY (UNLOCKS AIC / MET)</div>
+            <div class="search-row">
+              <input type="url" class="field-input" id="input-relay-url" value="${escapeAttr(getCorsRelayUrl())}" placeholder="https://your-worker.workers.dev" />
+              <button type="button" class="tool-btn" id="btn-save-relay">SAVE</button>
+            </div>
+          </div>
+        </div>
+        ${
+          relayConfigured
+            ? `<div class="proof-rail">${aicRail}</div>`
+            : `<div style="padding:0 10px 10px">${aicRail}</div>`
+        }
+      `;
+    } else {
+      const busCards =
+        this.benchAssets.length === 0
+          ? `<div class="drawer-note">No shared plates on the <b>BRUTALBENCH</b> bus yet. Export from MIMEOGRAPHIST or TESSELATOR, or push a prepared plate from BRICOLEUR.</div>`
+          : this.benchAssets
+              .map((a, idx) => {
+                const thumbUrl = a.blob ? URL.createObjectURL(a.blob) : '';
+                return `
+                  <button type="button" class="proof-thumb-card" data-bus-idx="${idx}" title="${escapeAttr(a.label)} (${escapeAttr(a.fromApp)})">
+                    <div class="proof-thumb-media checker-bg">
+                      ${thumbUrl ? `<img src="${thumbUrl}" alt="${escapeAttr(a.label)}" />` : ''}
+                    </div>
+                    <div class="proof-thumb-meta">
+                      <div class="proof-thumb-title">${escapeHtml(a.label)}</div>
+                      <div class="proof-thumb-sub">${escapeHtml(a.fromApp.toUpperCase())} · ${escapeHtml(a.kind)}</div>
+                    </div>
+                  </button>`;
+              })
+              .join('');
+
+      bodyHtml = `<div class="proof-rail">${busCards}</div>`;
     }
 
-    if (hashParams.bench) {
-      const asset = await getBenchAsset(hashParams.bench);
-      if (asset) this.applyIncomingBenchAsset(asset);
-    }
+    const headExtras =
+      this.drawerTab === 'forage'
+        ? `<div class="strip-sep"></div>
+           ${(
+             [
+               ['ia-books', 'IA BOOKS'],
+               ['wellcome', 'WELLCOME'],
+               ['wikimedia', 'COMMONS'],
+             ] as const
+           )
+             .map(
+               ([c, lbl]) =>
+                 `<button type="button" class="chip-btn${this.forageCorpus === c ? ' active' : ''}" data-corpus="${c}">${lbl}</button>`
+             )
+             .join('')}
+           <div class="strip-sep"></div>
+           <input type="text" class="strip-search" id="input-forage-q" value="${escapeAttr(this.forageQuery)}" placeholder="Forage 1600s–1920s plates..." />
+           <button type="button" class="strip-tab active" id="btn-forage-go">GO</button>
+           <button type="button" class="strip-tab" id="btn-forage-shuffle" title="Surprise me: random vintage book plates">SHUFFLE</button>
+           <div class="strip-sep"></div>
+           ${(
+             [
+               ['all', 'ANY'],
+               ['portrait', 'PORT'],
+               ['landscape', 'LAND'],
+               ['square', 'SQ'],
+             ] as const
+           )
+             .map(
+               ([o, lbl]) =>
+                 `<button type="button" class="chip-btn${this.forageOrientation === o ? ' active' : ''}" data-orient="${o}" title="Filter aspect orientation">${lbl}</button>`
+             )
+             .join('')}
+           <button type="button" class="chip-btn${this.forageSmartExpand ? ' active' : ''}" id="btn-forage-expand" title="Expand modern terms into vintage archival synonyms">SYN</button>`
+        : this.drawerTab === 'curated'
+          ? `<div class="strip-sep"></div>
+             <button type="button" class="chip-btn${this.activePackId === 'all' ? ' active' : ''}" data-pack="all">ALL</button>
+             ${CURATED_PACKS.map(
+               (pk) =>
+                 `<button type="button" class="chip-btn${this.activePackId === pk.id ? ' active' : ''}" data-pack="${pk.id}">${escapeHtml(pk.label.split(' ')[0])}</button>`
+             ).join('')}`
+          : this.drawerTab === 'relay' && relayConfigured
+            ? `<div class="strip-sep"></div>
+               <input type="text" class="strip-search" id="input-aic-q" value="${escapeAttr(this.aicQuery)}" placeholder="Search AIC CC0 Prints..." />
+               <button type="button" class="strip-tab active" id="btn-aic-go">AIC GO</button>`
+            : '';
 
-    subscribeBenchEvents((ev) => {
-      if (ev.type !== 'asset-pushed' || !ev.id) return;
-      if (ev.fromApp === 'bricoleur') return;
-      if (ev.toApp && ev.toApp !== 'bricoleur') return;
-      if (ev.sessionId && ev.sessionId !== this.sessionId) return;
+    this.proofStripEl.innerHTML = `
+      <div class="proof-pull-bar" id="proof-pull-bar" title="Toggle Masonry Contact Sheet (A)">
+        <span class="proof-pull-grip"></span>
+        <span>${isExp ? '▼ DOCK FORAGING STRIP' : isCol ? '▲ OPEN FORAGING STRIP' : '▲ EXPAND MASONRY SHEET [A]'}</span>
+        <span class="proof-pull-grip"></span>
+      </div>
+      <div class="proof-strip-head">
+        <div class="proof-strip-left">
+          <button type="button" class="strip-tab${this.drawerTab === 'forage' ? ' active' : ''}" data-dtab="forage">FORAGE</button>
+          <button type="button" class="strip-tab${this.drawerTab === 'curated' ? ' active' : ''}" data-dtab="curated">CURATED</button>
+          <button type="button" class="strip-tab${this.drawerTab === 'relay' ? ' active' : ''}" data-dtab="relay">URL / RELAY${relayConfigured ? ' ●' : ''}</button>
+          <button type="button" class="strip-tab${this.drawerTab === 'bus' ? ' active' : ''}" data-dtab="bus">BENCH BUS (${this.benchAssets.length})</button>
+          ${headExtras}
+        </div>
+        <div class="proof-strip-right">
+          <span style="font-size:9px;color:var(--ink-muted);letter-spacing:0.06em">${clickHint}</span>
+          <button type="button" class="strip-tab" id="btn-strip-toggle">${isCol ? 'SHOW' : isExp ? 'DOCK' : 'SHEET'}</button>
+          ${!isCol ? `<button type="button" class="strip-tab" id="btn-strip-hide">HIDE</button>` : ''}
+        </div>
+      </div>
+      <div class="proof-body">${bodyHtml}</div>
+    `;
 
-      void getBenchAsset(ev.id).then((asset) => {
-        if (!asset) return;
-        this.applyIncomingBenchAsset(asset);
+    this.bindDrawerEvents();
+  }
+
+  private findDrawerPlate(source: string, id: string): ArchivePlateResult | undefined {
+    if (source === 'curated') return CURATED_PLATES.find((p) => p.id === id);
+    if (source === 'forage') return this.forageResults.find((p) => p.id === id);
+    if (source === 'aic') return this.aicResults.find((p) => p.id === id);
+    return undefined;
+  }
+
+  private bindDrawerEvents(): void {
+    this.q('#proof-pull-bar').addEventListener('click', () => {
+      if (this.stripMode === 'collapsed') this.setStripMode('strip');
+      else if (this.stripMode === 'strip') this.setStripMode('expanded');
+      else this.setStripMode('strip');
+    });
+
+    this.q('#btn-strip-toggle').addEventListener('click', () => {
+      if (this.stripMode === 'collapsed') this.setStripMode('strip');
+      else if (this.stripMode === 'strip') this.setStripMode('expanded');
+      else this.setStripMode('strip');
+    });
+
+    this.proofStripEl.querySelector('#btn-strip-hide')?.addEventListener('click', () => {
+      this.setStripMode('collapsed');
+    });
+
+    this.proofStripEl.querySelectorAll<HTMLButtonElement>('[data-dtab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const tab = btn.dataset.dtab as DrawerTab;
+        this.drawerTab = tab;
+        if (this.stripMode === 'collapsed') this.setStripMode('strip');
+        if (tab === 'forage' && this.forageResults.length === 0 && !this.forageLoading) {
+          void this.runForageSearch({ reset: true });
+        } else if (tab === 'bus') {
+          void this.refreshBenchAssets();
+        } else {
+          this.renderDrawer();
+        }
       });
     });
 
-    void this.refreshBenchAssets();
+    // Curated pack chips
+    this.proofStripEl.querySelectorAll<HTMLButtonElement>('[data-pack]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.activePackId = btn.dataset.pack || 'all';
+        this.renderDrawer();
+      });
+    });
+
+    // Forage corpus, orientation, synonyms, quick subjects, shuffle, load more
+    this.proofStripEl.querySelectorAll<HTMLButtonElement>('[data-corpus]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.forageCorpus = btn.dataset.corpus as ForageCorpus;
+        this.activeBookFilter = null;
+        void this.runForageSearch({ reset: true });
+      });
+    });
+
+    this.proofStripEl.querySelectorAll<HTMLButtonElement>('[data-orient]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.forageOrientation = btn.dataset.orient as OrientationFilter;
+        void this.runForageSearch({ reset: true });
+      });
+    });
+
+    this.proofStripEl.querySelector('#btn-forage-expand')?.addEventListener('click', () => {
+      this.forageSmartExpand = !this.forageSmartExpand;
+      void this.runForageSearch({ reset: true });
+    });
+
+    this.proofStripEl.querySelectorAll<HTMLButtonElement>('[data-quick-forage]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.forageQuery = btn.dataset.quickForage || 'woodcut';
+        this.activeBookFilter = null;
+        void this.runForageSearch({ reset: true });
+      });
+    });
+
+    const forageInput = this.proofStripEl.querySelector<HTMLInputElement>('#input-forage-q');
+    const forageGo = this.proofStripEl.querySelector<HTMLButtonElement>('#btn-forage-go');
+    if (forageInput && forageGo) {
+      forageInput.addEventListener('input', () => {
+        this.forageQuery = forageInput.value;
+      });
+      forageInput.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter') {
+          this.activeBookFilter = null;
+          void this.runForageSearch({ reset: true });
+        }
+      });
+      forageGo.addEventListener('click', () => {
+        this.activeBookFilter = null;
+        void this.runForageSearch({ reset: true });
+      });
+    }
+
+    this.proofStripEl.querySelector('#btn-forage-shuffle')?.addEventListener('click', () => {
+      const seed = SHUFFLE_SEEDS[Math.floor(Math.random() * SHUFFLE_SEEDS.length)];
+      this.forageQuery = seed;
+      this.activeBookFilter = null;
+      const randomOffset = Math.floor(Math.random() * 60);
+      const randomPage = 1 + Math.floor(Math.random() * 6);
+      void this.runForageSearch({ reset: true, startOffset: randomOffset, startPage: randomPage });
+    });
+
+    this.proofStripEl.querySelector('#btn-clear-book')?.addEventListener('click', () => {
+      this.activeBookFilter = null;
+      void this.runForageSearch({ reset: true });
+    });
+
+    this.proofStripEl.querySelector('#btn-more-rail')?.addEventListener('click', () => {
+      void this.runForageSearch({ reset: false });
+    });
+    this.proofStripEl.querySelector('#btn-more-sheet')?.addEventListener('click', () => {
+      void this.runForageSearch({ reset: false });
+    });
+
+    // Masonry card quick action buttons (+ PIN, LAB ->, SAME BOOK)
+    this.proofStripEl.querySelectorAll<HTMLButtonElement>('[data-act-pin]').forEach((btn) => {
+      btn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        const plate = this.findDrawerPlate(btn.dataset.actSrc || '', btn.dataset.actPin || '');
+        if (plate) this.addArchiveSpecimen(plate, { openInLab: false });
+      });
+    });
+
+    this.proofStripEl.querySelectorAll<HTMLButtonElement>('[data-act-lab]').forEach((btn) => {
+      btn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        const plate = this.findDrawerPlate(btn.dataset.actSrc || '', btn.dataset.actLab || '');
+        if (plate) this.addArchiveSpecimen(plate, { openInLab: true });
+      });
+    });
+
+    this.proofStripEl.querySelectorAll<HTMLButtonElement>('[data-act-book]').forEach((btn) => {
+      btn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        const plate = this.forageResults.find((p) => p.id === btn.dataset.actBook);
+        if (plate?.bookQuery) {
+          this.activeBookFilter = {
+            title: plate.bookTitle || plate.title,
+            query: plate.bookQuery,
+          };
+          void this.runForageSearch({ reset: true });
+        }
+      });
+    });
+
+    // Clicking the card itself
+    this.proofStripEl.querySelectorAll<HTMLElement>('[data-plate-id]').forEach((card) => {
+      card.addEventListener('click', (ev) => {
+        if ((ev.target as HTMLElement).closest('button')) return;
+        const plate = this.findDrawerPlate(
+          card.dataset.plateSrc || '',
+          card.dataset.plateId || ''
+        );
+        if (plate) this.addArchiveSpecimen(plate);
+      });
+    });
+
+    // AIC search & relay config
+    const aicInput = this.proofStripEl.querySelector<HTMLInputElement>('#input-aic-q');
+    const aicGo = this.proofStripEl.querySelector<HTMLButtonElement>('#btn-aic-go');
+    if (aicInput && aicGo) {
+      aicInput.addEventListener('input', () => {
+        this.aicQuery = aicInput.value;
+      });
+      aicInput.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter') void this.runAicSearch();
+      });
+      aicGo.addEventListener('click', () => void this.runAicSearch());
+    }
+
+    this.proofStripEl.querySelector('#btn-import-url')?.addEventListener('click', () => {
+      const inp = this.proofStripEl.querySelector<HTMLInputElement>('#input-direct-url');
+      const raw = inp?.value.trim() || '';
+      if (!raw) return;
+      void this.addUrlSpecimen(raw);
+      if (inp) inp.value = '';
+    });
+
+    this.proofStripEl.querySelector('#btn-save-relay')?.addEventListener('click', () => {
+      const inp = this.proofStripEl.querySelector<HTMLInputElement>('#input-relay-url');
+      setCorsRelayUrl(inp?.value || '');
+      showBenchToast(hasCorsRelay() ? 'SAVED CORS RELAY (AIC UNLOCKED)' : 'CLEARED CORS RELAY', {
+        tone: 'signal',
+      });
+      this.renderDrawer();
+    });
+
+    this.proofStripEl.querySelectorAll<HTMLButtonElement>('[data-bus-idx]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.dataset.busIdx);
+        const asset = this.benchAssets[idx];
+        if (asset?.blob) {
+          void this.addBenchAssetSpecimen(asset);
+        }
+      });
+    });
   }
 
-  private applyIncomingBenchAsset(asset: BenchAsset): void {
-    if (asset.kind === 'texture-recipe' && asset.recipeHash) {
-      const decoded = decodeStateFromHash(
-        asset.recipeHash.startsWith('#s=') ? asset.recipeHash : `#s=${asset.recipeHash}`
-      );
-      if (decoded) {
-        this.applyTexturePayload(decoded, asset.label);
+  private async runForageSearch(opts: {
+    reset: boolean;
+    startOffset?: number;
+    startPage?: number;
+  }): Promise<void> {
+    if (opts.reset) {
+      this.forageLoading = true;
+      this.forageLoadingMore = false;
+      this.forageError = '';
+      this.forageNextOffset = opts.startOffset ?? 0;
+      this.forageNextPage = opts.startPage ?? 1;
+      this.forageTotalHits = undefined;
+    } else {
+      if (this.forageLoadingMore || !this.forageHasMore) return;
+      this.forageLoadingMore = true;
+    }
+    this.renderDrawer();
+
+    try {
+      let page = await searchForageCorpus(this.forageCorpus, this.forageQuery, {
+        offset: this.forageNextOffset,
+        page: this.forageNextPage,
+        orientation: this.forageOrientation,
+        smartExpand: this.forageSmartExpand,
+        bookQuery: this.activeBookFilter?.query,
+      });
+
+      // If a shuffled random offset/page overshot the corpus size, retry cleanly from page 1 / offset 0
+      if (
+        opts.reset &&
+        page.items.length === 0 &&
+        ((opts.startOffset ?? 0) > 0 || (opts.startPage ?? 1) > 1)
+      ) {
+        this.forageNextOffset = 0;
+        this.forageNextPage = 1;
+        page = await searchForageCorpus(this.forageCorpus, this.forageQuery, {
+          offset: 0,
+          page: 1,
+          orientation: this.forageOrientation,
+          smartExpand: this.forageSmartExpand,
+          bookQuery: this.activeBookFilter?.query,
+        });
+      }
+
+      if (opts.reset) {
+        this.forageResults = page.items;
+      } else {
+        const seen = new Set(this.forageResults.map((x) => x.id));
+        for (const item of page.items) {
+          if (!seen.has(item.id)) this.forageResults.push(item);
+        }
+      }
+      this.forageHasMore = page.hasMore;
+      if (typeof page.nextOffset === 'number') this.forageNextOffset = page.nextOffset;
+      if (typeof page.nextPage === 'number') this.forageNextPage = page.nextPage;
+      if (typeof page.totalHits === 'number') this.forageTotalHits = page.totalHits;
+    } catch (err) {
+      this.forageError = err instanceof Error ? err.message : 'Archival search failed';
+      if (opts.reset) this.forageResults = [];
+      this.forageHasMore = false;
+    } finally {
+      this.forageLoading = false;
+      this.forageLoadingMore = false;
+      this.renderDrawer();
+    }
+  }
+
+  private async runAicSearch(): Promise<void> {
+    this.aicLoading = true;
+    this.aicError = '';
+    this.renderDrawer();
+    try {
+      this.aicResults = await searchAicPublicDomain(this.aicQuery, {
+        printsOnly: true,
+        limit: 18,
+      });
+    } catch (err) {
+      this.aicError = err instanceof Error ? err.message : 'AIC search failed';
+      this.aicResults = [];
+    } finally {
+      this.aicLoading = false;
+      this.renderDrawer();
+    }
+  }
+
+  /* ==================== INSPECTOR ==================== */
+
+  private renderInspector(): void {
+    if (this.mode === 'pinboard') {
+      this.renderPinboardInspector();
+    } else {
+      this.renderLabInspector();
+    }
+    this.bindAccordionToggles();
+  }
+
+  private bindAccordionToggles(): void {
+    this.inspectorEl.querySelectorAll<HTMLElement>('[data-toggle-sec]').forEach((head) => {
+      head.addEventListener('click', (ev) => {
+        if ((ev.target as HTMLElement).closest('button')) return;
+        const sec = head.dataset.toggleSec as SectionId;
+        this.openSections[sec] = !this.openSections[sec];
+        head.closest('.section')?.classList.toggle('collapsed', !this.openSections[sec]);
+      });
+    });
+  }
+
+  private renderPinboardInspector(): void {
+    const sel = this.getSelectedItem();
+    const activeSpec = this.getActiveSpecimen();
+
+    let sec1Html = '';
+    if (!sel) {
+      sec1Html = `
+        <div class="empty-inspector">
+          Click any specimen, note, or swatch card on the cutting mat to inspect it.<br/><br/>
+          Or pick plates from the <b>Foraging Strip</b> below, drag files in, or press <b>Ctrl+V</b>.
+        </div>
+      `;
+    } else if (sel.kind === 'specimen') {
+      const srcLine =
+        sel.source.kind === 'archive'
+          ? `${escapeHtml(sel.source.attribution)}${sel.source.license ? ` · ${escapeHtml(sel.source.license)}` : ''}${
+              sel.source.archiveUrl
+                ? ` · <a href="${escapeAttr(sel.source.archiveUrl)}" target="_blank" rel="noopener">SOURCE ↗</a>`
+                : ''
+            }`
+          : sel.source.kind === 'bench'
+            ? `Received from ${escapeHtml(sel.source.fromApp.toUpperCase())} (${escapeHtml(sel.source.name)})`
+            : `Local file: ${escapeHtml(sel.source.name)}`;
+
+      sec1Html = `
+        <div class="ctrl-row">
+          <div class="ctrl-label"><span>SPECIMEN LABEL</span><strong>${sel.naturalW}×${sel.naturalH}</strong></div>
+          <input type="text" class="field-input" id="inp-item-label" value="${escapeAttr(sel.label)}" />
+        </div>
+        <div class="meta-box">${srcLine}</div>
+        <div class="ctrl-row">
+          <div class="ctrl-label"><span>BOARD PREVIEW</span></div>
+          <div class="seg-row">
+            <button type="button" class="seg-btn${!sel.showPrepped ? ' active' : ''}" data-show-prep="0">RAW SCAN</button>
+            <button type="button" class="seg-btn${sel.showPrepped ? ' active' : ''}" data-show-prep="1">PREPPED</button>
+          </div>
+        </div>
+        <button type="button" class="full-btn signal" id="ins-open-lab">OPEN IN PLATE LAB →</button>
+        <div class="btn-grid-2">
+          <button type="button" class="full-btn" id="ins-sample-pal">SAMPLE PALETTE</button>
+          <button type="button" class="full-btn" id="ins-dup-item">DUPLICATE</button>
+        </div>
+        <div class="btn-grid-2">
+          <button type="button" class="full-btn" id="ins-to-front">TO FRONT</button>
+          <button type="button" class="full-btn warn" id="ins-del-item">DELETE</button>
+        </div>
+      `;
+    } else if (sel.kind === 'note') {
+      sec1Html = `
+        <div class="ctrl-row">
+          <div class="ctrl-label"><span>NOTE TITLE</span></div>
+          <input type="text" class="field-input" id="inp-item-label" value="${escapeAttr(sel.label)}" />
+        </div>
+        <div class="ctrl-row">
+          <div class="ctrl-label"><span>BODY</span></div>
+          <textarea class="field-textarea" id="inp-note-body">${escapeHtml(sel.body)}</textarea>
+        </div>
+        <div class="ctrl-row">
+          <div class="ctrl-label"><span>ACCENT</span></div>
+          <div class="seg-row">
+            ${(['neutral', 'signal', 'warn'] as const)
+              .map(
+                (a) =>
+                  `<button type="button" class="seg-btn${sel.accent === a ? ' active' : ''}" data-note-acc="${a}">${a.toUpperCase()}</button>`
+              )
+              .join('')}
+          </div>
+        </div>
+        <button type="button" class="full-btn warn" id="ins-del-item">DELETE NOTE</button>
+      `;
+    } else {
+      sec1Html = `
+        <div class="ctrl-row">
+          <div class="ctrl-label"><span>SWATCH LABEL</span></div>
+          <input type="text" class="field-input" id="inp-item-label" value="${escapeAttr(sel.label)}" />
+        </div>
+        <div class="meta-box">${sel.colors.join(' · ')}</div>
+        <button type="button" class="full-btn" id="ins-copy-hexes">COPY HEX LIST</button>
+        <button type="button" class="full-btn warn" id="ins-del-item">DELETE SWATCH</button>
+      `;
+    }
+
+    const quickPrepHtml =
+      sel?.kind === 'specimen'
+        ? `
+        <div class="ctrl-row">
+          <div class="ctrl-label"><span>TREATMENT</span><strong>${sel.prep.mode.toUpperCase()}</strong></div>
+          <div class="seg-row">
+            ${(
+              [
+                ['original', 'ORIG'],
+                ['ink-lift', 'INK LIFT'],
+                ['duotone', 'DUO'],
+                ['mimeo-vec', 'MIMEO'],
+              ] as const
+            )
+              .map(
+                ([m, lbl]) =>
+                  `<button type="button" class="seg-btn${sel.prep.mode === m ? ' active' : ''}" data-qmode="${m}">${lbl}</button>`
+              )
+              .join('')}
+          </div>
+        </div>
+        ${
+          sel.prep.mode === 'ink-lift'
+            ? `<div class="ctrl-row">
+                 <div class="ctrl-label"><span>PAPER KNOCKOUT</span><strong id="val-qthresh">${Math.round(sel.prep.threshold * 100)}%</strong></div>
+                 <input type="range" class="slider" id="rng-qthresh" min="0.10" max="0.95" step="0.01" value="${sel.prep.threshold}" />
+               </div>`
+            : ''
+        }
+        <div class="btn-grid-2">
+          <button type="button" class="full-btn${sel.prep.invert ? ' outline-signal' : ''}" id="btn-qinv">INVERT</button>
+          <button type="button" class="full-btn${sel.prep.despeckle ? ' outline-signal' : ''}" id="btn-qdesp">DESPECKLE</button>
+        </div>
+      `
+        : `<div class="empty-inspector">Select a specimen card to quick-prep or open in Plate Lab.</div>`;
+
+    this.inspectorEl.innerHTML = `
+      <div class="section${this.openSections.sec1 ? '' : ' collapsed'}">
+        <div class="section-head" data-toggle-sec="sec1">
+          <div class="section-head-left">
+            <span class="section-title">01 SELECTION</span>
+            <span class="section-badge">${sel ? sel.kind.toUpperCase() : 'NONE'}</span>
+          </div>
+        </div>
+        <div class="section-body">${sec1Html}</div>
+      </div>
+
+      <div class="section${this.openSections.sec2 ? '' : ' collapsed'}">
+        <div class="section-head" data-toggle-sec="sec2">
+          <div class="section-head-left">
+            <span class="section-title">02 QUICK PREP</span>
+          </div>
+        </div>
+        <div class="section-body">${quickPrepHtml}</div>
+      </div>
+
+      <div class="section${this.openSections.sec3 ? '' : ' collapsed'}">
+        <div class="section-head" data-toggle-sec="sec3">
+          <div class="section-head-left">
+            <span class="section-title">03 SUITE HANDOFF</span>
+            <span class="section-badge">${activeSpec ? activeSpec.label.slice(0, 12) : '—'}</span>
+          </div>
+        </div>
+        <div class="section-body">
+          <button type="button" class="full-btn signal" id="ho-push-tessel" ${activeSpec ? '' : 'disabled'}>PUSH TO TESSELATOR TRAY</button>
+          <div class="btn-grid-2">
+            <button type="button" class="full-btn outline-signal" id="ho-open-tessel" ${activeSpec ? '' : 'disabled'}>OPEN TESSEL ↗</button>
+            <button type="button" class="full-btn" id="ho-open-mimeo" ${activeSpec ? '' : 'disabled'}>SEND MIMEO ↗</button>
+          </div>
+          <div class="btn-grid-2">
+            <button type="button" class="full-btn" id="ho-dl-png" ${activeSpec ? '' : 'disabled'}>EXPORT .PNG</button>
+            <button type="button" class="full-btn" id="ho-dl-svg" ${activeSpec ? '' : 'disabled'}>EXPORT .SVG</button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    // Wire Pinboard inspector events
+    const labelInp = this.inspectorEl.querySelector<HTMLInputElement>('#inp-item-label');
+    if (labelInp && sel) {
+      labelInp.addEventListener('input', () => {
+        sel.label = labelInp.value;
+        const cardTitle = this.surfaceEl.querySelector<HTMLElement>(
+          `.board-card[data-item-id="${sel.id}"] .card-title`
+        );
+        if (cardTitle) cardTitle.textContent = sel.label;
+        this.schedulePersist();
+      });
+    }
+
+    if (sel?.kind === 'specimen') {
+      this.inspectorEl.querySelectorAll<HTMLButtonElement>('[data-show-prep]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          sel.showPrepped = btn.dataset.showPrep === '1';
+          this.schedulePersist();
+          this.renderInspector();
+          void this.renderStage();
+        });
+      });
+
+      this.inspectorEl.querySelector('#ins-open-lab')?.addEventListener('click', () => {
+        this.setMode('lab');
+      });
+      this.inspectorEl.querySelector('#ins-sample-pal')?.addEventListener('click', () => {
+        void this.samplePaletteFromSpecimen(sel);
+      });
+      this.inspectorEl.querySelector('#ins-dup-item')?.addEventListener('click', () => {
+        this.duplicateSpecimen(sel);
+      });
+      this.inspectorEl.querySelector('#ins-to-front')?.addEventListener('click', () => {
+        sel.zIndex = this.getNextZIndex();
+        this.schedulePersist();
+        void this.renderStage();
+      });
+
+      this.inspectorEl.querySelectorAll<HTMLButtonElement>('[data-qmode]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          sel.prep.mode = btn.dataset.qmode as PlateTreatmentMode;
+          sel.showPrepped = sel.prep.mode !== 'original';
+          this.schedulePersist();
+          this.renderInspector();
+          void this.renderStage();
+        });
+      });
+
+      const qThresh = this.inspectorEl.querySelector<HTMLInputElement>('#rng-qthresh');
+      if (qThresh) {
+        qThresh.addEventListener('input', () => {
+          sel.prep.threshold = Number(qThresh.value);
+          sel.showPrepped = true;
+          const out = this.inspectorEl.querySelector('#val-qthresh');
+          if (out) out.textContent = `${Math.round(sel.prep.threshold * 100)}%`;
+          this.schedulePersist();
+          void this.renderStage();
+        });
+      }
+
+      this.inspectorEl.querySelector('#btn-qinv')?.addEventListener('click', () => {
+        sel.prep.invert = !sel.prep.invert;
+        sel.showPrepped = true;
+        this.schedulePersist();
+        this.renderInspector();
+        void this.renderStage();
+      });
+
+      this.inspectorEl.querySelector('#btn-qdesp')?.addEventListener('click', () => {
+        sel.prep.despeckle = !sel.prep.despeckle;
+        sel.showPrepped = true;
+        this.schedulePersist();
+        this.renderInspector();
+        void this.renderStage();
+      });
+    } else if (sel?.kind === 'note') {
+      const bodyInp = this.inspectorEl.querySelector<HTMLTextAreaElement>('#inp-note-body');
+      bodyInp?.addEventListener('input', () => {
+        sel.body = bodyInp.value;
+        const bodyEl = this.surfaceEl.querySelector<HTMLElement>(
+          `.board-card[data-item-id="${sel.id}"] .note-body`
+        );
+        if (bodyEl) bodyEl.textContent = sel.body;
+        this.schedulePersist();
+      });
+      this.inspectorEl.querySelectorAll<HTMLButtonElement>('[data-note-acc]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          sel.accent = btn.dataset.noteAcc as NoteCard['accent'];
+          this.schedulePersist();
+          this.renderInspector();
+          void this.renderStage();
+        });
+      });
+    } else if (sel?.kind === 'swatch') {
+      this.inspectorEl.querySelector('#ins-copy-hexes')?.addEventListener('click', () => {
+        void copyTextToClipboard(sel.colors.join(', ')).then((ok) =>
+          showBenchToast(ok ? 'COPIED PALETTE HEX LIST' : 'COPY FAILED')
+        );
+      });
+    }
+
+    this.inspectorEl.querySelector('#ins-del-item')?.addEventListener('click', () => {
+      if (sel) this.removeBoardItem(sel.id);
+    });
+
+    this.wireHandoffButtons();
+  }
+
+  private renderLabInspector(): void {
+    const spec = this.getActiveSpecimen();
+    if (!spec) {
+      this.inspectorEl.innerHTML = `
+        <div class="section">
+          <div class="section-head"><span class="section-title">01 PLATE LAB</span></div>
+          <div class="section-body">
+            <div class="empty-inspector">Select or forage a specimen from the strip below to begin plate preparation.</div>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    const p = spec.prep;
+
+    const treatmentBody =
+      p.mode === 'ink-lift'
+        ? `
+          <div class="ctrl-row">
+            <div class="ctrl-label"><span>KNOCKOUT THRESHOLD</span><strong id="val-thresh">${Math.round(p.threshold * 100)}%</strong></div>
+            <input type="range" class="slider" id="rng-thresh" min="0.08" max="0.95" step="0.01" value="${p.threshold}" />
+          </div>
+          <div class="ctrl-row">
+            <div class="ctrl-label"><span>EDGE SOFTNESS</span><strong id="val-soft">${Math.round(p.softness * 100)}%</strong></div>
+            <input type="range" class="slider" id="rng-soft" min="0.01" max="0.40" step="0.01" value="${p.softness}" />
+          </div>
+          ${this.renderInkToneControl(p.inkTone)}
+          ${p.inkTone === 'primary' || p.inkTone === 'spot' ? this.renderPalettePicker(p.paletteId) : ''}
+        `
+        : p.mode === 'duotone'
+          ? `
+            ${this.renderInkToneControl(p.inkTone)}
+            ${this.renderPalettePicker(p.paletteId)}
+            <button type="button" class="full-btn${p.invertPalette ? ' outline-signal' : ''}" id="btn-inv-pal">INVERT STOCK / INK</button>
+          `
+          : p.mode === 'mimeo-vec'
+            ? `
+              <div class="ctrl-row">
+                <div class="ctrl-label"><span>VECTOR ENGINE</span></div>
+                <div class="seg-row">
+                  ${(
+                    [
+                      ['bitmap-dither', '1-BIT'],
+                      ['halftone-transfer', 'HALFTONE'],
+                      ['photocopy', 'COPIER'],
+                    ] as const
+                  )
+                    .map(
+                      ([g, lbl]) =>
+                        `<button type="button" class="seg-btn${p.mimeoGenerator === g ? ' active' : ''}" data-mgen="${g}">${lbl}</button>`
+                    )
+                    .join('')}
+                </div>
+              </div>
+              <div class="ctrl-row">
+                <div class="ctrl-label"><span>DENSITY SCALE</span><strong id="val-mscale">${p.mimeoScale.toFixed(2)}×</strong></div>
+                <input type="range" class="slider" id="rng-mscale" min="0.50" max="2.00" step="0.05" value="${p.mimeoScale}" />
+              </div>
+              <div class="ctrl-row">
+                <div class="ctrl-label"><span>SEED</span></div>
+                <div class="search-row">
+                  <input type="text" class="field-input" id="inp-mseed" value="${escapeAttr(p.mimeoSeed)}" />
+                  <button type="button" class="tool-btn" id="btn-mseed-rnd">RND</button>
+                </div>
+              </div>
+              ${this.renderInkToneControl(p.inkTone)}
+              ${p.inkTone === 'primary' || p.inkTone === 'spot' ? this.renderPalettePicker(p.paletteId) : ''}
+            `
+            : `<div class="meta-box">Clean cropped &amp; leveled original plate. Switch to <b>INK LIFT</b> to strip paper to transparency, or <b>MIMEO</b> for pure SVG vectorization.</div>`;
+
+    this.inspectorEl.innerHTML = `
+      <div class="section${this.openSections.sec1 ? '' : ' collapsed'}">
+        <div class="section-head" data-toggle-sec="sec1">
+          <div class="section-head-left">
+            <span class="section-title">01 CROP &amp; GEOMETRY</span>
+            <span class="section-badge">${p.rotateDeg}°</span>
+          </div>
+        </div>
+        <div class="section-body">
+          <div class="ctrl-row">
+            <div class="ctrl-label"><span>ASPECT RATIO</span></div>
+            <div class="seg-row">
+              ${(['free', '1:1', '4:5', '3:4', '16:9'] as CropAspectId[])
+                .map(
+                  (asp) =>
+                    `<button type="button" class="seg-btn${p.aspect === asp ? ' active' : ''}" data-aspect="${asp}">${asp.toUpperCase()}</button>`
+                )
+                .join('')}
+            </div>
+          </div>
+          <div class="btn-grid-2">
+            <button type="button" class="full-btn${this.cropMode ? ' signal' : ' outline-signal'}" id="lab-toggle-crop">${this.cropMode ? 'DONE CROPPING' : 'EDIT CROP [K]'}</button>
+            <button type="button" class="full-btn${p.autoTrim ? ' outline-signal' : ''}" id="lab-autotrim">AUTO-TRIM</button>
+          </div>
+          <div class="btn-grid-3">
+            <button type="button" class="full-btn" id="lab-rot">ROT 90°</button>
+            <button type="button" class="full-btn${p.flipX ? ' outline-signal' : ''}" id="lab-fliph">FLIP H</button>
+            <button type="button" class="full-btn${p.flipY ? ' outline-signal' : ''}" id="lab-flipv">FLIP V</button>
+          </div>
+          <button type="button" class="full-btn" id="lab-reset-crop">RESET CROP FRAME</button>
+        </div>
+      </div>
+
+      <div class="section${this.openSections.sec2 ? '' : ' collapsed'}">
+        <div class="section-head" data-toggle-sec="sec2">
+          <div class="section-head-left">
+            <span class="section-title">02 LEVELS &amp; CLEANUP</span>
+          </div>
+        </div>
+        <div class="section-body">
+          <div class="ctrl-row">
+            <div class="ctrl-label"><span>BLACK POINT</span><strong id="val-bp">${Math.round(p.blackPoint * 100)}%</strong></div>
+            <input type="range" class="slider" id="rng-bp" min="0" max="0.60" step="0.01" value="${p.blackPoint}" />
+          </div>
+          <div class="ctrl-row">
+            <div class="ctrl-label"><span>WHITE POINT</span><strong id="val-wp">${Math.round(p.whitePoint * 100)}%</strong></div>
+            <input type="range" class="slider" id="rng-wp" min="0.40" max="1.00" step="0.01" value="${p.whitePoint}" />
+          </div>
+          <div class="ctrl-row">
+            <div class="ctrl-label"><span>MIDTONE GAMMA</span><strong id="val-gam">${p.gamma.toFixed(2)}</strong></div>
+            <input type="range" class="slider" id="rng-gam" min="0.40" max="2.40" step="0.02" value="${p.gamma}" />
+          </div>
+          <div class="btn-grid-2">
+            <button type="button" class="full-btn${p.invert ? ' outline-signal' : ''}" id="lab-inv">INVERT PLATE</button>
+            <button type="button" class="full-btn${p.despeckle ? ' outline-signal' : ''}" id="lab-desp">DESPECKLE</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="section${this.openSections.sec3 ? '' : ' collapsed'}">
+        <div class="section-head" data-toggle-sec="sec3">
+          <div class="section-head-left">
+            <span class="section-title">03 INK LIFT &amp; TREATMENT</span>
+            <span class="section-badge">${p.mode.toUpperCase()}</span>
+          </div>
+        </div>
+        <div class="section-body">
+          <div class="seg-row">
+            ${(
+              [
+                ['original', 'ORIG'],
+                ['ink-lift', 'INK LIFT'],
+                ['duotone', 'DUO'],
+                ['mimeo-vec', 'MIMEO'],
+              ] as const
+            )
+              .map(
+                ([m, lbl]) =>
+                  `<button type="button" class="seg-btn${p.mode === m ? ' active' : ''}" data-tmode="${m}">${lbl}</button>`
+              )
+              .join('')}
+          </div>
+          ${treatmentBody}
+        </div>
+      </div>
+
+      <div class="section${this.openSections.sec4 ? '' : ' collapsed'}">
+        <div class="section-head" data-toggle-sec="sec4">
+          <div class="section-head-left">
+            <span class="section-title">04 HANDOFF &amp; EXPORT</span>
+          </div>
+        </div>
+        <div class="section-body">
+          <button type="button" class="full-btn signal" id="ho-push-tessel">PUSH TO TESSELATOR TRAY</button>
+          <div class="btn-grid-2">
+            <button type="button" class="full-btn outline-signal" id="ho-open-tessel">OPEN TESSEL ↗</button>
+            <button type="button" class="full-btn" id="ho-open-mimeo">SEND MIMEO ↗</button>
+          </div>
+          <div class="btn-grid-2">
+            <button type="button" class="full-btn" id="ho-dl-png">EXPORT .PNG</button>
+            <button type="button" class="full-btn" id="ho-dl-svg">EXPORT .SVG</button>
+          </div>
+          <div class="btn-grid-2">
+            <button type="button" class="full-btn" id="lab-fork-board">FORK TO BOARD</button>
+            <button type="button" class="full-btn" id="lab-sample-pal">SAMPLE PALETTE</button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    this.wireLabInspectorEvents(spec);
+    this.wireHandoffButtons();
+  }
+
+  private renderInkToneControl(inkTone: InkToneChoice): string {
+    return `
+      <div class="ctrl-row">
+        <div class="ctrl-label"><span>INK COLOR</span></div>
+        <div class="seg-row">
+          ${(
+            [
+              ['black', 'BLK'],
+              ['white', 'WHT'],
+              ['primary', 'PAL INK'],
+              ['spot', 'SPOT'],
+            ] as const
+          )
+            .map(
+              ([tone, lbl]) =>
+                `<button type="button" class="seg-btn${inkTone === tone ? ' active' : ''}" data-inktone="${tone}">${lbl}</button>`
+            )
+            .join('')}
+        </div>
+      </div>
+    `;
+  }
+
+  private renderPalettePicker(activeId: BenchPaletteId): string {
+    return `
+      <div class="ctrl-row">
+        <div class="ctrl-label"><span>PRINT PALETTE</span></div>
+        <div class="palette-grid">
+          ${BENCH_PALETTES.filter((pal) => pal.bg !== null)
+            .map(
+              (pal) => `
+            <button type="button" class="pal-chip${pal.id === activeId ? ' active' : ''}" data-pal="${pal.id}" title="${escapeAttr(pal.name)}">
+              <span class="pal-dot" style="background:${pal.previewBg};box-shadow:inset 5px 0 0 ${pal.previewFg}"></span>
+              <span class="pal-name">${escapeHtml(pal.name.split('/')[0].trim())}</span>
+            </button>`
+            )
+            .join('')}
+        </div>
+      </div>
+    `;
+  }
+
+  private wireLabInspectorEvents(spec: SpecimenCard): void {
+    const p = spec.prep;
+    const commit = (fit = false) => {
+      spec.showPrepped = p.mode !== 'original' || p.invert || p.despeckle;
+      this.schedulePersist();
+      void this.renderStage(fit);
+    };
+
+    // Aspect ratio
+    this.inspectorEl.querySelectorAll<HTMLButtonElement>('[data-aspect]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        p.aspect = btn.dataset.aspect as CropAspectId;
+        const oriented = getOrientedDimensions(spec.naturalW, spec.naturalH, p.rotateDeg);
+        p.crop = fitCropRectToAspect(p.crop, p.aspect, oriented.width, oriented.height);
+        this.renderInspector();
+        commit(true);
+      });
+    });
+
+    this.inspectorEl.querySelector('#lab-toggle-crop')?.addEventListener('click', () => {
+      this.cropMode = !this.cropMode;
+      if (this.cropMode) this.splitCompare = false;
+      this.renderToolbar();
+      this.renderInspector();
+      void this.renderStage(true);
+    });
+
+    this.inspectorEl.querySelector('#lab-autotrim')?.addEventListener('click', () => {
+      p.autoTrim = !p.autoTrim;
+      this.renderInspector();
+      commit(true);
+    });
+
+    this.inspectorEl.querySelector('#lab-rot')?.addEventListener('click', () => {
+      p.rotateDeg = ((p.rotateDeg + 90) % 360) as 0 | 90 | 180 | 270;
+      p.crop = { x: 0, y: 0, w: 1, h: 1 };
+      this.renderInspector();
+      commit(true);
+    });
+
+    this.inspectorEl.querySelector('#lab-fliph')?.addEventListener('click', () => {
+      p.flipX = !p.flipX;
+      this.renderInspector();
+      commit(false);
+    });
+
+    this.inspectorEl.querySelector('#lab-flipv')?.addEventListener('click', () => {
+      p.flipY = !p.flipY;
+      this.renderInspector();
+      commit(false);
+    });
+
+    this.inspectorEl.querySelector('#lab-reset-crop')?.addEventListener('click', () => {
+      p.crop = { x: 0, y: 0, w: 1, h: 1 };
+      p.aspect = 'free';
+      p.autoTrim = false;
+      this.renderInspector();
+      commit(true);
+    });
+
+    // Levels
+    this.bindSlider('#rng-bp', '#val-bp', (v) => {
+      p.blackPoint = v;
+      commit(false);
+    }, (v) => `${Math.round(v * 100)}%`);
+
+    this.bindSlider('#rng-wp', '#val-wp', (v) => {
+      p.whitePoint = v;
+      commit(false);
+    }, (v) => `${Math.round(v * 100)}%`);
+
+    this.bindSlider('#rng-gam', '#val-gam', (v) => {
+      p.gamma = v;
+      commit(false);
+    }, (v) => v.toFixed(2));
+
+    this.inspectorEl.querySelector('#lab-inv')?.addEventListener('click', () => {
+      p.invert = !p.invert;
+      this.renderInspector();
+      commit(false);
+    });
+
+    this.inspectorEl.querySelector('#lab-desp')?.addEventListener('click', () => {
+      p.despeckle = !p.despeckle;
+      this.renderInspector();
+      commit(false);
+    });
+
+    // Treatment mode
+    this.inspectorEl.querySelectorAll<HTMLButtonElement>('[data-tmode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        p.mode = btn.dataset.tmode as PlateTreatmentMode;
+        this.renderInspector();
+        commit(false);
+      });
+    });
+
+    this.bindSlider('#rng-thresh', '#val-thresh', (v) => {
+      p.threshold = v;
+      commit(false);
+    }, (v) => `${Math.round(v * 100)}%`);
+
+    this.bindSlider('#rng-soft', '#val-soft', (v) => {
+      p.softness = v;
+      commit(false);
+    }, (v) => `${Math.round(v * 100)}%`);
+
+    this.inspectorEl.querySelectorAll<HTMLButtonElement>('[data-inktone]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        p.inkTone = btn.dataset.inktone as InkToneChoice;
+        this.renderInspector();
+        commit(false);
+      });
+    });
+
+    this.inspectorEl.querySelectorAll<HTMLButtonElement>('[data-pal]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        p.paletteId = btn.dataset.pal as BenchPaletteId;
+        this.renderInspector();
+        commit(false);
+      });
+    });
+
+    this.inspectorEl.querySelector('#btn-inv-pal')?.addEventListener('click', () => {
+      p.invertPalette = !p.invertPalette;
+      this.renderInspector();
+      commit(false);
+    });
+
+    this.inspectorEl.querySelectorAll<HTMLButtonElement>('[data-mgen]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        p.mimeoGenerator = btn.dataset.mgen as PlatePrepStateMimeoGen;
+        this.renderInspector();
+        commit(false);
+      });
+    });
+
+    this.bindSlider('#rng-mscale', '#val-mscale', (v) => {
+      p.mimeoScale = v;
+      commit(false);
+    }, (v) => `${v.toFixed(2)}×`);
+
+    const seedInp = this.inspectorEl.querySelector<HTMLInputElement>('#inp-mseed');
+    seedInp?.addEventListener('change', () => {
+      p.mimeoSeed = seedInp.value.trim() || 'BRIC-01';
+      commit(false);
+    });
+    this.inspectorEl.querySelector('#btn-mseed-rnd')?.addEventListener('click', () => {
+      p.mimeoSeed = randomSeedString();
+      this.renderInspector();
+      commit(false);
+    });
+
+    this.inspectorEl.querySelector('#lab-fork-board')?.addEventListener('click', () => {
+      this.duplicateSpecimen(spec);
+      showBenchToast('FORKED PREPARED COPY ONTO PINBOARD', { tone: 'signal' });
+    });
+
+    this.inspectorEl.querySelector('#lab-sample-pal')?.addEventListener('click', () => {
+      void this.samplePaletteFromSpecimen(spec);
+    });
+  }
+
+  private bindSlider(
+    inputSel: string,
+    valSel: string,
+    onChange: (val: number) => void,
+    format: (val: number) => string
+  ): void {
+    const inp = this.inspectorEl.querySelector<HTMLInputElement>(inputSel);
+    const out = this.inspectorEl.querySelector<HTMLElement>(valSel);
+    if (!inp) return;
+    inp.addEventListener('input', () => {
+      const v = Number(inp.value);
+      if (out) out.textContent = format(v);
+      onChange(v);
+    });
+  }
+
+  private wireHandoffButtons(): void {
+    this.inspectorEl.querySelector('#ho-push-tessel')?.addEventListener('click', () => {
+      void this.pushActiveToTesselator(false);
+    });
+    this.inspectorEl.querySelector('#ho-open-tessel')?.addEventListener('click', () => {
+      void this.pushActiveToTesselator(true);
+    });
+    this.inspectorEl.querySelector('#ho-open-mimeo')?.addEventListener('click', () => {
+      void this.sendActiveToMimeographist();
+    });
+    this.inspectorEl.querySelector('#ho-dl-png')?.addEventListener('click', () => {
+      void this.downloadActivePlate('png');
+    });
+    this.inspectorEl.querySelector('#ho-dl-svg')?.addEventListener('click', () => {
+      void this.downloadActivePlate('svg');
+    });
+  }
+
+  /* ==================== BOARD MUTATIONS ==================== */
+
+  private nextBoardPosition(): { x: number; y: number } {
+    const count = this.doc.items.length;
+    const col = count % 4;
+    const row = Math.floor(count / 4) % 3;
+    return {
+      x: 110 + col * 420 + (row % 2) * 24,
+      y: 110 + row * 380,
+    };
+  }
+
+  private addArchiveSpecimen(
+    plate: ArchivePlateResult,
+    opts?: { openInLab?: boolean }
+  ): void {
+    const pos = this.nextBoardPosition();
+    const ar = plate.aspectRatio && plate.aspectRatio > 0.1 ? plate.aspectRatio : 0.8;
+    const cardW = 360;
+    const cardH = clampRange(Math.round(cardW / ar), 220, 520);
+    const natW = plate.width || Math.round(1000 * Math.min(1.6, ar));
+    const natH = plate.height || Math.round(natW / ar);
+
+    const spec: SpecimenCard = {
+      kind: 'specimen',
+      id: createBenchId('spec'),
+      label: plate.title.toUpperCase().slice(0, 32),
+      tags: plate.pack ? [plate.pack] : [plate.provider],
+      x: pos.x,
+      y: pos.y,
+      w: cardW,
+      h: cardH,
+      zIndex: this.getNextZIndex(),
+      naturalW: natW,
+      naturalH: natH,
+      source: {
+        kind: 'archive',
+        url: plate.url,
+        thumbUrl: plate.thumbUrl,
+        attribution: `${plate.creator}${plate.date ? ` (${plate.date})` : ''}`,
+        archiveUrl: plate.archiveUrl,
+        provider: plate.provider,
+        license: plate.license,
+      },
+      prep: createDefaultPrep('ink-lift'),
+      showPrepped: false,
+      createdAt: Date.now(),
+    };
+    this.doc.items.push(spec);
+    this.doc.activeSpecimenId = spec.id;
+    this.selectedId = spec.id;
+    this.schedulePersist();
+
+    if (opts?.openInLab) {
+      if (this.stripMode === 'expanded') {
+        this.stripMode = 'strip';
+        this.proofStripEl.classList.remove('expanded');
+      }
+      this.setMode('lab');
+      showBenchToast(`LOADED IN LAB: ${spec.label}`, { tone: 'signal' });
+      return;
+    }
+
+    this.renderInspector();
+    this.renderToolbar();
+    void this.renderStage(this.mode === 'lab');
+    this.updateHud(spec);
+    showBenchToast(
+      this.mode === 'lab' ? `LOADED IN LAB: ${spec.label}` : `PINNED: ${spec.label}`
+    );
+  }
+
+  private async addUrlSpecimen(url: string): Promise<void> {
+    try {
+      const img = await loadCorsSafeImage(url);
+      const pos = this.nextBoardPosition();
+      const aspect = (img.naturalWidth || 800) / Math.max(1, img.naturalHeight || 800);
+      const w = 360;
+      const h = clampRange(Math.round(w / aspect), 200, 520);
+      const filePart = decodeURIComponent(url.split('/').pop()?.split('?')[0] || 'URL PLATE')
+        .replace(/\.[^.]+$/, '')
+        .replace(/[_-]+/g, ' ')
+        .toUpperCase()
+        .slice(0, 32);
+
+      const spec: SpecimenCard = {
+        kind: 'specimen',
+        id: createBenchId('spec'),
+        label: filePart || 'URL SPECIMEN',
+        tags: ['url'],
+        x: pos.x,
+        y: pos.y,
+        w,
+        h,
+        zIndex: this.getNextZIndex(),
+        naturalW: img.naturalWidth || 800,
+        naturalH: img.naturalHeight || 800,
+        source: {
+          kind: 'archive',
+          url,
+          thumbUrl: url,
+          attribution: new URL(url).hostname,
+          archiveUrl: url,
+          provider: 'url',
+          license: 'External URL',
+        },
+        prep: createDefaultPrep('ink-lift'),
+        showPrepped: false,
+        createdAt: Date.now(),
+      };
+      this.doc.items.push(spec);
+      this.doc.activeSpecimenId = spec.id;
+      this.selectedId = spec.id;
+      this.schedulePersist();
+      this.renderInspector();
+      this.renderToolbar();
+      void this.renderStage(this.mode === 'lab');
+      showBenchToast(`IMPORTED URL: ${spec.label}`, { tone: 'signal' });
+    } catch {
+      showBenchToast('COULD NOT LOAD URL (CORS BLOCKED — TRY RELAY OR PASTE IMAGE)', {
+        tone: 'warn',
+      });
+    }
+  }
+
+  private async handleDroppedFiles(files: FileList): Promise<void> {
+    const jsonFile = Array.from(files).find((f) => /\.json$/i.test(f.name));
+    if (jsonFile) {
+      try {
+        const loaded = await parseAndHydratePortableBoard(await jsonFile.text());
+        this.doc = loaded;
+        this.selectedId = this.doc.activeSpecimenId ?? this.doc.items[0]?.id ?? null;
+        this.schedulePersist();
+        this.renderAll(true);
+        showBenchToast(`LOADED BOARD: ${jsonFile.name.toUpperCase()}`, { tone: 'signal' });
         return;
+      } catch {
+        showBenchToast('INVALID BOARD JSON', { tone: 'warn' });
+      }
+    }
+    await this.handleImageFiles(files);
+  }
+
+  private async handleImageFiles(files: FileList): Promise<void> {
+    for (const file of Array.from(files)) {
+      if (file.type.startsWith('image/') || /\.svg$/i.test(file.name)) {
+        await this.addBlobSpecimen(file, file.name);
+      }
+    }
+  }
+
+  private async addBlobSpecimen(blob: Blob, rawName: string): Promise<void> {
+    const stored = await putLocalBlob(blob, rawName);
+    const url = await resolveLocalBlobUrl(stored.id);
+    let nw = 800;
+    let nh = 800;
+    if (url) {
+      try {
+        const img = await loadCorsSafeImage(url);
+        nw = img.naturalWidth || 800;
+        nh = img.naturalHeight || 800;
+      } catch {
+        // Keep defaults
       }
     }
 
-    if (asset.blob) {
-      const url = URL.createObjectURL(asset.blob);
-      const slot = this.getNextClippingSlot();
-      const clip: ClippingItem = {
-        id: createBenchId('clip'),
-        label: asset.label.slice(0, 28) || 'BENCH PLATE',
-        source: { kind: 'bench', name: asset.label, objectUrl: url },
-        ...slot,
-        rotation: 0,
-        flipX: false,
-        flipY: false,
-        cropShape: 'rect',
-        cropPanX: 0,
-        cropPanY: 0,
-        cropZoom: 1,
-        opacity: 1,
-        blendMode: 'normal',
-        frameBorder: false,
-        lockedToLayout: this.doc.clippings.length === 0,
-        treatment: createDefaultTreatment('ink-lift'),
-      };
-      this.doc.clippings.push(clip);
-      this.selection = { kind: 'clipping', id: clip.id };
-      this.renderClippingInspector();
-      this.scheduleRender();
-      showBenchToast(`IMPORTED BENCH PLATE: ${clip.label}`, { tone: 'signal' });
-    }
+    const pos = this.nextBoardPosition();
+    const aspect = nw / Math.max(1, nh);
+    const w = 360;
+    const h = clampRange(Math.round(w / aspect), 200, 520);
+    const label =
+      rawName
+        .replace(/\.[^.]+$/, '')
+        .replace(/[_-]+/g, ' ')
+        .toUpperCase()
+        .slice(0, 32) || 'LOCAL PLATE';
+
+    const spec: SpecimenCard = {
+      kind: 'specimen',
+      id: createBenchId('spec'),
+      label,
+      tags: ['local'],
+      x: pos.x,
+      y: pos.y,
+      w,
+      h,
+      zIndex: this.getNextZIndex(),
+      naturalW: nw,
+      naturalH: nh,
+      source: {
+        kind: 'blob',
+        blobId: stored.id,
+        name: rawName,
+        mimeType: stored.mimeType,
+      },
+      prep: createDefaultPrep('ink-lift'),
+      showPrepped: false,
+      createdAt: Date.now(),
+    };
+    this.doc.items.push(spec);
+    this.doc.activeSpecimenId = spec.id;
+    this.selectedId = spec.id;
+    this.schedulePersist();
+    this.renderInspector();
+    this.renderToolbar();
+    void this.renderStage(this.mode === 'lab');
+    this.updateHud(spec);
+    showBenchToast(`ADDED PLATE: ${spec.label}`, { tone: 'signal' });
   }
 
-  private applyTexturePayload(payload: ShareableStatePayload, label: string): void {
-    this.doc.finish.enabled = true;
-    this.doc.finish.presetId = null;
-    this.doc.finish.payload = payload;
-    this.renderFinishInspector();
-    this.scheduleRender();
-    showBenchToast(`APPLIED LIVE MIMEOGRAPHIST TEXTURE: ${label.toUpperCase()}`, {
+  private async addBenchAssetSpecimen(asset: BenchAsset): Promise<void> {
+    if (!asset.blob) return;
+    const stored = await putLocalBlob(asset.blob, asset.label || 'bench-plate');
+    const url = await resolveLocalBlobUrl(stored.id);
+    let nw = asset.width || 800;
+    let nh = asset.height || 800;
+    if (url) {
+      try {
+        const img = await loadCorsSafeImage(url);
+        nw = img.naturalWidth || nw;
+        nh = img.naturalHeight || nh;
+      } catch {
+        // Keep metadata defaults
+      }
+    }
+
+    const pos = this.nextBoardPosition();
+    const aspect = nw / Math.max(1, nh);
+    const w = 360;
+    const h = clampRange(Math.round(w / aspect), 200, 520);
+
+    const spec: SpecimenCard = {
+      kind: 'specimen',
+      id: createBenchId('spec'),
+      label: (asset.label || 'BENCH PLATE').toUpperCase().slice(0, 32),
+      tags: [asset.fromApp],
+      x: pos.x,
+      y: pos.y,
+      w,
+      h,
+      zIndex: this.getNextZIndex(),
+      naturalW: nw,
+      naturalH: nh,
+      source: {
+        kind: 'bench',
+        blobId: stored.id,
+        name: asset.label,
+        mimeType: stored.mimeType,
+        fromApp: asset.fromApp,
+      },
+      prep: createDefaultPrep('original'),
+      showPrepped: false,
+      createdAt: Date.now(),
+    };
+    this.doc.items.push(spec);
+    this.doc.activeSpecimenId = spec.id;
+    this.selectedId = spec.id;
+    this.schedulePersist();
+    this.renderInspector();
+    this.renderToolbar();
+    void this.renderStage(this.mode === 'lab');
+    showBenchToast(`RECEIVED FROM ${asset.fromApp.toUpperCase()}: ${spec.label}`, {
       tone: 'signal',
     });
   }
 
-  private async openCoverInMimeographist(): Promise<void> {
+  private addNoteCard(): void {
+    const pos = this.nextBoardPosition();
+    const note: NoteCard = {
+      kind: 'note',
+      id: createBenchId('note'),
+      label: `NOTE // ${String(this.doc.items.length + 1).padStart(2, '0')}`,
+      body: 'Reference notes, print stock ideas, or grid cues...',
+      x: pos.x,
+      y: pos.y,
+      w: 320,
+      h: 190,
+      zIndex: this.getNextZIndex(),
+      accent: 'neutral',
+      createdAt: Date.now(),
+    };
+    this.doc.items.push(note);
+    this.selectedId = note.id;
+    this.schedulePersist();
+    this.renderInspector();
+    void this.renderStage();
+  }
+
+  private duplicateSpecimen(spec: SpecimenCard): void {
+    const copy: SpecimenCard = {
+      ...spec,
+      id: createBenchId('spec'),
+      label: `${spec.label.slice(0, 26)} COPY`,
+      x: Math.min(BOARD_W - 220, spec.x + 36),
+      y: Math.min(BOARD_H - 220, spec.y + 36),
+      zIndex: this.getNextZIndex(),
+      prep: clonePrep(spec.prep),
+      showPrepped: true,
+      createdAt: Date.now(),
+    };
+    this.doc.items.push(copy);
+    this.doc.activeSpecimenId = copy.id;
+    this.selectedId = copy.id;
+    this.schedulePersist();
+    this.renderInspector();
+    if (this.mode === 'pinboard') void this.renderStage();
+  }
+
+  private async samplePaletteFromSpecimen(spec: SpecimenCard): Promise<void> {
     try {
-      const previewBlob = await renderCoverPreviewBlobForBench(this.doc);
-      const recipeHash = encodeStateToHash(this.doc.finish.payload);
-      const rawS = recipeHash.startsWith('#s=') ? recipeHash.slice(3) : recipeHash;
-      const title =
-        this.doc.texts.find((t) => t.role === 'title')?.text.replace(/\s+/g, ' ').slice(0, 28) ||
-        'BRICOLEUR COVER';
-
-      const asset = await putBenchAsset({
-        kind: 'cover-preview',
-        fromApp: 'bricoleur',
-        toApp: 'mimeographist',
-        sessionId: this.sessionId,
-        label: title,
-        recipeHash,
-        blob: previewBlob,
-        mimeType: 'image/png',
-      });
-
-      const targetUrl = resolveSiblingUrl('mimeographist', {
-        s: rawS,
-        bench: asset.id,
-        session: this.sessionId,
-        from: 'bricoleur',
-      });
-      window.open(targetUrl, '_blank');
-      showBenchToast('OPENED COVER IN MIMEOGRAPHIST ↗', { tone: 'signal' });
+      const img = await this.loadSpecimenImage(spec);
+      const colors = extractSpecimenPalette(img, 5);
+      const card: SwatchCard = {
+        kind: 'swatch',
+        id: createBenchId('sw'),
+        label: `PALETTE // ${spec.label.slice(0, 18)}`,
+        colors,
+        sourceLabel: spec.label,
+        x: Math.min(BOARD_W - 360, spec.x + 28),
+        y: Math.min(BOARD_H - 180, spec.y + spec.h + 18),
+        w: 340,
+        h: 120,
+        zIndex: this.getNextZIndex(),
+        createdAt: Date.now(),
+      };
+      this.doc.items.push(card);
+      if (this.mode === 'pinboard') {
+        this.selectedId = card.id;
+        this.renderInspector();
+        void this.renderStage();
+      }
+      this.schedulePersist();
+      showBenchToast(`SAMPLED 5-TONE PALETTE ONTO PINBOARD`, { tone: 'signal' });
     } catch {
-      showBenchToast('COULD NOT PREPARE COVER PREVIEW FOR MIMEOGRAPHIST', { tone: 'warn' });
+      showBenchToast('COULD NOT SAMPLE PALETTE (CORS ERROR)', { tone: 'warn' });
     }
   }
 
-  private async sendClippingToMimeographist(clip: ClippingItem): Promise<void> {
-    try {
-      let blob: Blob;
-      if (clip.source.kind === 'procedural') {
-        const colors = resolveCoverColors(this.doc);
-        const svg = buildProceduralPlateSvg({
-          generatorId: clip.source.generatorId,
-          seed: clip.source.seed,
-          width: 800,
-          height: 1000,
-          complexity: clip.source.complexity,
-          density: clip.source.density,
-          strokeWeight: clip.source.strokeWeight,
-          primaryInk: '#000000',
-          spotInk: '#333333',
-          paper: colors.paper,
-        });
-        blob = new Blob([svg], { type: 'image/svg+xml;charset=utf-8' });
-      } else {
-        const url = clip.source.kind === 'archive' ? clip.source.url : clip.source.objectUrl;
-        const img = await loadCorsSafeImage(url);
-        blob = await imageElementToPngBlob(img, 1000);
+  private removeBoardItem(id: string): void {
+    this.doc.items = this.doc.items.filter((it) => it.id !== id);
+    if (this.selectedId === id) {
+      this.selectedId = this.doc.items[0]?.id ?? null;
+    }
+    if (this.doc.activeSpecimenId === id) {
+      this.doc.activeSpecimenId =
+        this.doc.items.find((it) => it.kind === 'specimen')?.id ?? null;
+    }
+    void pruneUnusedBlobs(this.doc);
+    this.schedulePersist();
+    this.renderInspector();
+    this.renderToolbar();
+    void this.renderStage();
+    this.updateHud();
+  }
+
+  private autoTidyBoard(): void {
+    const gap = 28;
+    const padX = 72;
+    const padY = 82;
+    const cols = 4;
+    const colW = Math.floor((BOARD_W - padX * 2 - gap * (cols - 1)) / cols);
+    const colHeights = new Array(cols).fill(padY);
+
+    const sorted = [...this.doc.items].sort((a, b) => a.createdAt - b.createdAt);
+    for (const item of sorted) {
+      let bestCol = 0;
+      for (let c = 1; c < cols; c++) {
+        if (colHeights[c] < colHeights[bestCol]) bestCol = c;
       }
+      const ratio = item.w / Math.max(60, item.h);
+      item.w = colW;
+      item.h =
+        item.kind === 'swatch'
+          ? 124
+          : item.kind === 'note'
+            ? 200
+            : clampRange(Math.round(colW / ratio), 220, 520);
+      item.x = padX + bestCol * (colW + gap);
+      item.y = colHeights[bestCol];
+      colHeights[bestCol] += item.h + gap;
+    }
+
+    this.schedulePersist();
+    void this.renderStage(true);
+    showBenchToast('ARRANGED BOARD INTO CONTACT SHEET');
+  }
+
+  /* ==================== EXPORTS & TRANSFER BUS HANDOFF ==================== */
+
+  private async exportBoardJson(): Promise<void> {
+    try {
+      const json = await serializeBoardToPortableJson(this.doc);
+      downloadTextFile('bricoleur-board.bricoleur.json', json, 'application/json');
+      showBenchToast('SAVED PORTABLE .BRICOLEUR.JSON BOARD', { tone: 'signal' });
+    } catch {
+      showBenchToast('COULD NOT SERIALIZE BOARD JSON', { tone: 'warn' });
+    }
+  }
+
+  private async downloadActivePlate(format: 'png' | 'svg'): Promise<void> {
+    const spec = this.getActiveSpecimen();
+    if (!spec) {
+      showBenchToast('SELECT A SPECIMEN FIRST', { tone: 'warn' });
+      return;
+    }
+    try {
+      const img = await this.loadSpecimenImage(spec);
+      const payload = await exportPreparedPlatePayload(img, spec.prep, spec.label, {
+        forceFormat: format,
+        scale: this.pngScale,
+      });
+      const slug = spec.label
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-|-$/g, '') || 'plate';
+      downloadBlob(`bricoleur-${slug}-${spec.prep.mode}.${payload.ext}`, payload.blob);
+      showBenchToast(
+        `EXPORTED ${payload.ext.toUpperCase()} (${payload.width}×${payload.height})`,
+        { tone: 'signal' }
+      );
+    } catch {
+      showBenchToast('EXPORT FAILED (CHECK PLATE CORS)', { tone: 'warn' });
+    }
+  }
+
+  private async pushActiveToTesselator(openTab: boolean): Promise<void> {
+    const spec = this.getActiveSpecimen();
+    if (!spec) {
+      showBenchToast('SELECT A SPECIMEN FIRST', { tone: 'warn' });
+      return;
+    }
+    try {
+      const img = await this.loadSpecimenImage(spec);
+      const payload = await exportPreparedPlatePayload(img, spec.prep, spec.label, {
+        scale: 2,
+      });
+
+      // Omit sessionId so any already-open TESSELATOR tab refreshes its Transfer Tray
+      // AND places the plate immediately into its selected cell.
+      const asset = await putBenchAsset({
+        kind: 'plate-image',
+        fromApp: 'bricoleur',
+        toApp: 'tesselator',
+        label: spec.label,
+        blob: payload.blob,
+        mimeType: payload.mimeType,
+        width: payload.width,
+        height: payload.height,
+      });
+
+      void this.refreshBenchAssets();
+
+      if (openTab) {
+        const url = resolveSiblingUrl('tesselator', {
+          bench: asset.id,
+          from: 'bricoleur',
+        });
+        window.open(url, 'brutalbench-tessel');
+        showBenchToast(`SENT "${spec.label}" TO TESSELATOR ↗`, { tone: 'signal' });
+      } else {
+        showBenchToast(`PUSHED "${spec.label}" TO TESSELATOR TRAY`, {
+          tone: 'signal',
+          actionLabel: 'OPEN TESSEL ↗',
+          onAction: () => {
+            const url = resolveSiblingUrl('tesselator', {
+              bench: asset.id,
+              from: 'bricoleur',
+            });
+            window.open(url, 'brutalbench-tessel');
+          },
+        });
+      }
+    } catch {
+      showBenchToast('COULD NOT PREPARE PLATE FOR TESSELATOR (CORS ERROR)', { tone: 'warn' });
+    }
+  }
+
+  private async sendActiveToMimeographist(): Promise<void> {
+    const spec = this.getActiveSpecimen();
+    if (!spec) {
+      showBenchToast('SELECT A SPECIMEN FIRST', { tone: 'warn' });
+      return;
+    }
+    try {
+      const img = await this.loadSpecimenImage(spec);
+      const payload = await exportPreparedPlatePayload(img, spec.prep, spec.label, {
+        forceFormat: 'png',
+        scale: 2,
+      });
 
       const asset = await putBenchAsset({
         kind: 'plate-image',
         fromApp: 'bricoleur',
         toApp: 'mimeographist',
         sessionId: this.sessionId,
-        label: clip.label,
-        blob,
-        mimeType: blob.type,
+        label: spec.label,
+        blob: payload.blob,
+        mimeType: payload.mimeType,
+        width: payload.width,
+        height: payload.height,
       });
 
-      const targetUrl = resolveSiblingUrl('mimeographist', {
+      const url = resolveSiblingUrl('mimeographist', {
         bench: asset.id,
         session: this.sessionId,
         from: 'bricoleur',
       });
-      window.open(targetUrl, '_blank');
-      showBenchToast(`SENT "${clip.label}" TO MIMEOGRAPHIST DENSITY ENGINE ↗`, { tone: 'signal' });
+      window.open(url, 'brutalbench-mimeo');
+      showBenchToast(`SENT "${spec.label}" TO MIMEOGRAPHIST ↗`, { tone: 'signal' });
     } catch {
       showBenchToast('COULD NOT SEND PLATE TO MIMEOGRAPHIST (CORS ERROR)', { tone: 'warn' });
     }
   }
+
+  private async initBenchHandoff(): Promise<void> {
+    await this.refreshBenchAssets();
+    const hash = parseBenchHashParams(window.location.hash);
+    if (hash.bench) {
+      const incoming = await getBenchAsset(hash.bench);
+      if (incoming?.blob) {
+        await this.addBenchAssetSpecimen(incoming);
+      }
+    }
+
+    subscribeBenchEvents((ev) => {
+      if (ev.type !== 'asset-pushed' || !ev.id) return;
+      void this.refreshBenchAssets();
+      if (ev.fromApp === 'bricoleur') return;
+      if (ev.toApp && ev.toApp !== 'bricoleur') return;
+      if (ev.sessionId && ev.sessionId !== this.sessionId) return;
+
+      void getBenchAsset(ev.id).then((asset) => {
+        if (!asset?.blob) return;
+        void this.addBenchAssetSpecimen(asset);
+      });
+    });
+  }
+
+  private async refreshBenchAssets(): Promise<void> {
+    const all = await listBenchAssets();
+    this.benchAssets = all.filter((a) => Boolean(a.blob));
+    if (this.drawerTab === 'bus') {
+      this.renderDrawer();
+    } else {
+      const busTab = this.proofStripEl.querySelector<HTMLButtonElement>('[data-dtab="bus"]');
+      if (busTab) busTab.textContent = `BENCH BUS (${this.benchAssets.length})`;
+    }
+  }
+
+  private updateHud(activeSpecOverride?: SpecimenCard): void {
+    const specimens = this.doc.items.filter((i) => i.kind === 'specimen').length;
+    const spec = activeSpecOverride ?? this.getActiveSpecimen();
+
+    if (this.mode === 'pinboard') {
+      this.hudLeftEl.innerHTML = `MODE <strong>01 PINBOARD</strong> · SPECIMENS <strong>${specimens}</strong> · CARDS <strong>${this.doc.items.length}</strong>`;
+    } else if (spec) {
+      const cw = Math.round(spec.naturalW * spec.prep.crop.w);
+      const ch = Math.round(spec.naturalH * spec.prep.crop.h);
+      this.hudLeftEl.innerHTML = `MODE <strong>02 PLATE LAB</strong> · <strong>${escapeHtml(spec.label)}</strong> · CROP <strong>${cw}×${ch}</strong> · <strong>${spec.prep.mode.toUpperCase()}</strong>`;
+    } else {
+      this.hudLeftEl.innerHTML = `MODE <strong>02 PLATE LAB</strong> · NO SPECIMEN`;
+    }
+
+    const persistLabel = this.saveState === 'saving' ? 'SAVING…' : 'SAVED LOCAL';
+    this.hudRightEl.innerHTML = `<strong>${persistLabel}</strong> · DROP FILES OR PASTE (CTRL+V)`;
+  }
+}
+
+type PlatePrepStateMimeoGen = 'bitmap-dither' | 'halftone-transfer' | 'photocopy';
+
+function isHexLight(hex: string): boolean {
+  const clean = hex.replace('#', '');
+  const full =
+    clean.length === 3
+      ? clean
+          .split('')
+          .map((c) => c + c)
+          .join('')
+      : clean;
+  const n = parseInt(full, 16);
+  if (Number.isNaN(n)) return false;
+  const r = (n >> 16) & 255;
+  const g = (n >> 8) & 255;
+  const b = n & 255;
+  return 0.299 * r + 0.587 * g + 0.114 * b > 165;
 }
 
 function clampRange(val: number, min: number, max: number): number {
@@ -2071,10 +2981,7 @@ function clampRange(val: number, min: number, max: number): number {
 }
 
 function escapeHtml(s: string): string {
-  return s
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
 function escapeAttr(s: string): string {

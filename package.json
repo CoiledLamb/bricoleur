@@ -1,7 +1,7 @@
 {
   "name": "bricoleur",
   "version": "0.1.0",
-  "description": "Zero-dependency brutalist cover, sleeve, and poster studio combining public-domain archival plates, print-native procedural graphics, custom typography, and live MIMEOGRAPHIST print decay.",
+  "description": "Zero-dependency archival foraging board and darkroom plate-prep lab (Ink Lift paper knockout, levels, crop, and MIMEO vectorization) for the BRUTALBENCH suite.",
   "type": "module",
   "license": "MIT",
   "repository": {

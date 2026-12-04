@@ -1,134 +1,135 @@
-import type { BenchFormatId } from 'brutalbench/formats';
 import type { BenchPaletteId } from 'brutalbench/palettes';
-import type { ShareableStatePayload } from 'mimeographist/core';
 
-export type LayoutArchetypeId =
-  | 'monograph'
-  | 'swiss-grid'
-  | 'banded-press'
-  | 'full-bleed'
-  | 'open-collage';
+export type WorkspaceMode = 'pinboard' | 'lab';
 
-export type ProceduralPlateId =
-  | 'topographic'
-  | 'moire'
-  | 'warp-field'
-  | 'swiss-construct'
-  | 'orbital-diagram'
-  | 'monoliths';
+export type PlateTreatmentMode = 'original' | 'ink-lift' | 'duotone' | 'mimeo-vec';
 
-export type ClippingTreatmentMode = 'original' | 'ink-lift' | 'duotone' | 'mimeo-vector';
+export type CropAspectId = 'free' | '1:1' | '4:5' | '3:4' | '16:9';
 
-export type InkToneChoice = 'primary' | 'spot' | 'paper';
+export type InkToneChoice = 'black' | 'white' | 'primary' | 'spot';
 
-export interface ClippingTreatment {
-  mode: ClippingTreatmentMode;
-  /** 0.05..0.95 luminance cutoff for paper knockout */
-  inkLiftThreshold: number;
-  /** 0.01..0.35 edge feathering */
-  inkLiftSoftness: number;
-  invertPlate: boolean;
-  inkTone: 'primary' | 'spot';
+export type LabBackdropMode = 'checker' | 'dark' | 'paper';
+
+export interface CropRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface PlatePrepState {
+  crop: CropRect;
+  aspect: CropAspectId;
+  rotateDeg: 0 | 90 | 180 | 270;
+  flipX: boolean;
+  flipY: boolean;
+  autoTrim: boolean;
+  /** 0..0.60 shadow crush */
+  blackPoint: number;
+  /** 0.40..1.0 highlight clip */
+  whitePoint: number;
+  /** 0.40..2.40 midtone curve */
+  gamma: number;
+  invert: boolean;
+  /** 3x3 dust/foxing cleanup pass before knockout */
+  despeckle: boolean;
+  mode: PlateTreatmentMode;
+  /** 0.05..0.95 luminance cutoff for Ink Lift paper knockout */
+  threshold: number;
+  /** 0.01..0.40 alpha edge feathering */
+  softness: number;
+  paletteId: BenchPaletteId;
+  invertPalette: boolean;
+  inkTone: InkToneChoice;
   mimeoGenerator: 'bitmap-dither' | 'halftone-transfer' | 'photocopy';
   mimeoSeed: string;
   /** 0.5..2.0 dot/dither density scale */
   mimeoScale: number;
 }
 
-export type ClippingSource =
+export type ForageCorpus = 'ia-books' | 'wellcome' | 'wikimedia';
+
+export type OrientationFilter = 'all' | 'portrait' | 'landscape' | 'square';
+
+export type SpecimenSource =
   | {
       kind: 'archive';
       url: string;
       thumbUrl?: string;
       attribution: string;
       archiveUrl?: string;
-      provider: 'curated' | 'aic' | 'wikimedia' | 'url';
+      provider: 'curated' | 'ia-books' | 'wellcome' | 'wikimedia' | 'aic' | 'url';
+      license?: string;
     }
   | {
-      kind: 'procedural';
-      generatorId: ProceduralPlateId;
-      seed: string;
-      complexity: number;
-      density: number;
-      strokeWeight: number;
-    }
-  | {
-      kind: 'upload' | 'bench';
+      kind: 'blob';
+      blobId: string;
       name: string;
-      /** Runtime object/data URL for local or transferred binary images */
-      objectUrl: string;
+      mimeType: string;
+    }
+  | {
+      kind: 'bench';
+      blobId: string;
+      name: string;
+      mimeType: string;
+      fromApp: string;
     };
 
-export interface ClippingItem {
+export interface SpecimenCard {
+  kind: 'specimen';
   id: string;
   label: string;
-  source: ClippingSource;
-  /** Normalized document coordinates (0..1) */
+  tags: string[];
+  /** Board coordinates in virtual px (on 2400x1600 cutting mat) */
   x: number;
   y: number;
   w: number;
   h: number;
-  rotation: number;
-  flipX: boolean;
-  flipY: boolean;
-  cropShape: 'rect' | 'circle' | 'raw';
-  cropPanX: number;
-  cropPanY: number;
-  cropZoom: number;
-  opacity: number;
-  blendMode: 'normal' | 'multiply' | 'screen';
-  frameBorder: boolean;
-  lockedToLayout: boolean;
-  treatment: ClippingTreatment;
+  zIndex: number;
+  naturalW: number;
+  naturalH: number;
+  source: SpecimenSource;
+  prep: PlatePrepState;
+  /** Whether the pinboard card previews the prepped plate vs raw scan */
+  showPrepped: boolean;
+  createdAt: number;
 }
 
-export type TextRole = 'title' | 'subtitle' | 'meta' | 'badge' | 'custom';
-
-export interface TextBlock {
+export interface NoteCard {
+  kind: 'note';
   id: string;
-  role: TextRole;
-  text: string;
-  /** Normalized document coordinates (0..1) */
+  label: string;
+  body: string;
   x: number;
   y: number;
   w: number;
-  fontFamily: string;
-  /** Relative size (% of min(docW, docH), e.g. 9.5 = 9.5% of short edge) */
-  sizePct: number;
-  weight: number;
-  italic: boolean;
-  uppercase: boolean;
-  trackingEm: number;
-  lineHeight: number;
-  align: 'left' | 'center' | 'right';
-  ink: InkToneChoice;
-  knockoutBg: 'none' | 'primary' | 'spot' | 'paper';
-  knockoutPad: number;
-  lockedToLayout: boolean;
+  h: number;
+  zIndex: number;
+  accent: 'neutral' | 'signal' | 'warn';
+  createdAt: number;
 }
 
-export interface MimeoFinishState {
-  enabled: boolean;
-  presetId: string | null;
-  opacity: number;
-  blendMode: 'multiply' | 'screen' | 'normal';
-  payload: ShareableStatePayload;
+export interface SwatchCard {
+  kind: 'swatch';
+  id: string;
+  label: string;
+  colors: string[];
+  sourceLabel?: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  zIndex: number;
+  createdAt: number;
 }
 
-export interface CoverDocument {
-  v: 1;
-  formatId: BenchFormatId;
-  customWidth: number;
-  customHeight: number;
-  paletteId: BenchPaletteId;
-  invertPalette: boolean;
-  layoutId: LayoutArchetypeId;
-  marginPct: number;
-  showGridRules: boolean;
-  showCropMarks: boolean;
-  clippings: ClippingItem[];
-  texts: TextBlock[];
-  finish: MimeoFinishState;
+export type BoardItem = SpecimenCard | NoteCard | SwatchCard;
+
+export interface BoardDocument {
+  v: 2;
+  name: string;
+  items: BoardItem[];
+  activeSpecimenId: string | null;
 }
 
 export interface ArchivePlateResult {
@@ -139,29 +140,54 @@ export interface ArchivePlateResult {
   url: string;
   thumbUrl: string;
   archiveUrl?: string;
-  provider: 'curated' | 'aic' | 'wikimedia';
+  provider: 'curated' | 'ia-books' | 'wellcome' | 'wikimedia' | 'aic';
   pack?: string;
   license: string;
+  width?: number;
+  height?: number;
+  aspectRatio?: number;
+  bookTitle?: string;
+  /** Corpus-specific token used by "SAME BOOK" to pull sibling plates from the same volume */
+  bookQuery?: string;
+  averageColor?: string;
 }
 
-export interface FontEntry {
-  id: string;
-  label: string;
-  family: string;
-  category: 'mono' | 'sans' | 'serif' | 'display' | 'custom';
-  isCustom?: boolean;
-  fileName?: string;
+export interface ArchiveSearchPage {
+  items: ArchivePlateResult[];
+  hasMore: boolean;
+  nextOffset?: number;
+  nextPage?: number;
+  totalHits?: number;
 }
 
-export function createDefaultTreatment(mode: ClippingTreatmentMode = 'ink-lift'): ClippingTreatment {
+export function createDefaultPrep(mode: PlateTreatmentMode = 'ink-lift'): PlatePrepState {
   return {
+    crop: { x: 0, y: 0, w: 1, h: 1 },
+    aspect: 'free',
+    rotateDeg: 0,
+    flipX: false,
+    flipY: false,
+    autoTrim: false,
+    blackPoint: 0.04,
+    whitePoint: 0.94,
+    gamma: 1.0,
+    invert: false,
+    despeckle: false,
     mode,
-    inkLiftThreshold: 0.72,
-    inkLiftSoftness: 0.14,
-    invertPlate: false,
-    inkTone: 'primary',
+    threshold: 0.72,
+    softness: 0.14,
+    paletteId: 'paper-ink',
+    invertPalette: false,
+    inkTone: 'black',
     mimeoGenerator: 'bitmap-dither',
     mimeoSeed: 'BRIC-01',
     mimeoScale: 1.0,
+  };
+}
+
+export function clonePrep(prep: PlatePrepState): PlatePrepState {
+  return {
+    ...prep,
+    crop: { ...prep.crop },
   };
 }
