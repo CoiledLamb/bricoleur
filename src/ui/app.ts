@@ -1,15 +1,25 @@
-import { resolveSiblingUrl } from 'brutalbench/apps';
 import {
-  BenchAsset,
+  type BenchAsset,
+  type BenchAssetMeta,
+  type StudioBusController,
+  clearBenchAssets,
   createBenchId,
+  createStudioBusController,
+  deleteBenchAsset,
   getBenchAsset,
-  listBenchAssets,
-  parseBenchHashParams,
-  putBenchAsset,
-  subscribeBenchEvents,
+  listBenchAssetMeta,
+  openOrFocusStudioWindow,
 } from 'brutalbench/bus';
 import { copyTextToClipboard, downloadBlob, downloadTextFile } from 'brutalbench/io';
-import { BENCH_PALETTES, BenchPaletteId } from 'brutalbench/palettes';
+import { getBenchBrandLockup } from 'brutalbench/mascots';
+import {
+  type BenchPaletteId,
+  getAllBenchPalettes,
+  getBenchPalette,
+  publishSwatchesAsBenchPalette,
+  removeCustomBenchPalette,
+  subscribeBenchPalettes,
+} from 'brutalbench/palettes';
 import { bindStudioShortcuts } from 'brutalbench/shortcuts';
 import { mountBrandSwitcher } from 'brutalbench/switcher';
 import { getBenchTheme, initBenchTheme, setBenchTheme } from 'brutalbench/theme';
@@ -65,7 +75,6 @@ import {
   SwatchCard,
   WorkspaceMode,
 } from '../types';
-import { BRICOLEUR_MARK_SVG, BRICOLEUR_WORDMARK_SVG } from './wordmark';
 
 type DrawerTab = 'forage' | 'curated' | 'relay' | 'bus';
 type SectionId = 'sec1' | 'sec2' | 'sec3' | 'sec4';
@@ -144,7 +153,7 @@ export class BricoleurStudio {
   private doc: BoardDocument = createStarterBoard();
   private mode: WorkspaceMode = 'pinboard';
   private selectedId: string | null = this.doc.activeSpecimenId;
-  private sessionId = createBenchId('bric');
+  private busController!: StudioBusController;
 
   // Plate Lab state
   private cropMode = false;
@@ -174,7 +183,7 @@ export class BricoleurStudio {
   private aicResults: ArchivePlateResult[] = [];
   private aicLoading = false;
   private aicError = '';
-  private benchAssets: BenchAsset[] = [];
+  private benchAssets: BenchAssetMeta[] = [];
 
   // UI & persistence state
   private theme: 'dark' | 'light' = 'dark';
@@ -215,6 +224,13 @@ export class BricoleurStudio {
       this.renderToolbar();
     });
 
+    subscribeBenchPalettes(() => {
+      if (this.mode === 'lab') {
+        this.renderInspector();
+        void this.renderStage(false);
+      }
+    });
+
     void this.bootstrap();
   }
 
@@ -232,12 +248,13 @@ export class BricoleurStudio {
   }
 
   private mountShell(): void {
+    const brandLockup = getBenchBrandLockup('bricoleur');
     this.root.innerHTML = `
       <div class="studio">
         <header class="topbar">
           <div class="brand" id="brand-launcher">
-            ${BRICOLEUR_MARK_SVG}
-            ${BRICOLEUR_WORDMARK_SVG}
+            ${brandLockup?.mascot ?? ''}
+            ${brandLockup?.wordmark ?? ''}
           </div>
           <nav class="mode-tabs" id="mode-tabs">
             <button class="mode-tab active" data-mode="pinboard" title="Spatial foraging &amp; reference board (1)">
@@ -1299,20 +1316,21 @@ export class BricoleurStudio {
     } else {
       const busCards =
         this.benchAssets.length === 0
-          ? `<div class="drawer-note">No shared plates on the <b>BRUTALBENCH</b> bus yet. Export from MIMEOGRAPHIST or TESSELATOR, or push a prepared plate from BRICOLEUR.</div>`
+          ? `<div class="drawer-note">No shared plates on the <b>BRUTALBENCH</b> bus yet. Export from MIMEOGRAPHIST, TESSELATOR, or GEOMETER, or push a prepared plate from BRICOLEUR.</div>`
           : this.benchAssets
-              .map((a, idx) => {
-                const thumbUrl = a.blob ? URL.createObjectURL(a.blob) : '';
+              .map((a) => {
+                const thumbUrl = a.thumbDataUrl || '';
                 return `
-                  <button type="button" class="proof-thumb-card" data-bus-idx="${idx}" title="${escapeAttr(a.label)} (${escapeAttr(a.fromApp)})">
+                  <div class="proof-thumb-card" data-bus-id="${escapeAttr(a.id)}" title="${escapeAttr(a.label)} (${escapeAttr(a.fromApp)})" style="position:relative;cursor:pointer">
                     <div class="proof-thumb-media checker-bg">
-                      ${thumbUrl ? `<img src="${thumbUrl}" alt="${escapeAttr(a.label)}" />` : ''}
+                      ${thumbUrl ? `<img src="${thumbUrl}" alt="${escapeAttr(a.label)}" />` : `<span style="font-size:10px;color:var(--ink-muted)">${escapeHtml(a.kind.toUpperCase())}</span>`}
                     </div>
                     <div class="proof-thumb-meta">
                       <div class="proof-thumb-title">${escapeHtml(a.label)}</div>
                       <div class="proof-thumb-sub">${escapeHtml(a.fromApp.toUpperCase())} · ${escapeHtml(a.kind)}</div>
                     </div>
-                  </button>`;
+                    <button type="button" class="bench-tray-del" data-bus-del="${escapeAttr(a.id)}" title="Remove from Transfer Bus" style="position:absolute;top:4px;right:4px">×</button>
+                  </div>`;
               })
               .join('');
 
@@ -1364,7 +1382,10 @@ export class BricoleurStudio {
             ? `<div class="strip-sep"></div>
                <input type="text" class="strip-search" id="input-aic-q" value="${escapeAttr(this.aicQuery)}" placeholder="Search AIC CC0 Prints..." />
                <button type="button" class="strip-tab active" id="btn-aic-go">AIC GO</button>`
-            : '';
+            : this.drawerTab === 'bus' && this.benchAssets.length > 0
+              ? `<div class="strip-sep"></div>
+                 <button type="button" class="strip-tab" id="btn-clear-bus" title="Clear all assets on the BRUTALBENCH Transfer Bus">CLEAR BUS</button>`
+              : '';
 
     this.proofStripEl.innerHTML = `
       <div class="proof-pull-bar" id="proof-pull-bar" title="Toggle Masonry Contact Sheet (A)">
@@ -1580,13 +1601,26 @@ export class BricoleurStudio {
       this.renderDrawer();
     });
 
-    this.proofStripEl.querySelectorAll<HTMLButtonElement>('[data-bus-idx]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const idx = Number(btn.dataset.busIdx);
-        const asset = this.benchAssets[idx];
-        if (asset?.blob) {
-          void this.addBenchAssetSpecimen(asset);
-        }
+    this.proofStripEl.querySelector('#btn-clear-bus')?.addEventListener('click', () => {
+      void clearBenchAssets().then(() => this.refreshBenchAssets());
+    });
+
+    this.proofStripEl.querySelectorAll<HTMLButtonElement>('[data-bus-del]').forEach((btn) => {
+      btn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        const id = btn.dataset.busDel;
+        if (id) void deleteBenchAsset(id).then(() => this.refreshBenchAssets());
+      });
+    });
+
+    this.proofStripEl.querySelectorAll<HTMLElement>('[data-bus-id]').forEach((card) => {
+      card.addEventListener('click', (ev) => {
+        if ((ev.target as HTMLElement).closest('button')) return;
+        const id = card.dataset.busId;
+        if (!id) return;
+        void getBenchAsset(id).then((asset) => {
+          if (asset?.blob) void this.addBenchAssetSpecimen(asset);
+        });
       });
     });
   }
@@ -1775,6 +1809,7 @@ export class BricoleurStudio {
           <input type="text" class="field-input" id="inp-item-label" value="${escapeAttr(sel.label)}" />
         </div>
         <div class="meta-box">${sel.colors.join(' · ')}</div>
+        <button type="button" class="full-btn signal" id="ins-pub-palette">PUBLISH TO SUITE PALETTES ★</button>
         <button type="button" class="full-btn" id="ins-copy-hexes">COPY HEX LIST</button>
         <button type="button" class="full-btn warn" id="ins-del-item">DELETE SWATCH</button>
       `;
@@ -1951,6 +1986,11 @@ export class BricoleurStudio {
         });
       });
     } else if (sel?.kind === 'swatch') {
+      this.inspectorEl.querySelector('#ins-pub-palette')?.addEventListener('click', () => {
+        void publishSwatchesAsBenchPalette(sel.label, sel.colors, 'bricoleur').then((pal) => {
+          showBenchToast(`PUBLISHED "${pal.name}" ACROSS BRUTALBENCH ★`, { tone: 'signal' });
+        });
+      });
       this.inspectorEl.querySelector('#ins-copy-hexes')?.addEventListener('click', () => {
         void copyTextToClipboard(sel.colors.join(', ')).then((ok) =>
           showBenchToast(ok ? 'COPIED PALETTE HEX LIST' : 'COPY FAILED')
@@ -2174,20 +2214,27 @@ export class BricoleurStudio {
   }
 
   private renderPalettePicker(activeId: BenchPaletteId): string {
+    const activeSpec = getBenchPalette(activeId);
     return `
       <div class="ctrl-row">
         <div class="ctrl-label"><span>PRINT PALETTE</span></div>
         <div class="palette-grid">
-          ${BENCH_PALETTES.filter((pal) => pal.bg !== null)
+          ${getAllBenchPalettes()
+            .filter((pal) => pal.bg !== null)
             .map(
               (pal) => `
-            <button type="button" class="pal-chip${pal.id === activeId ? ' active' : ''}" data-pal="${pal.id}" title="${escapeAttr(pal.name)}">
+            <button type="button" class="pal-chip${pal.id === activeId ? ' active' : ''}" data-pal="${pal.id}" title="${escapeAttr(pal.isCustom ? `${pal.name} (Shift+Click to remove)` : pal.name)}">
               <span class="pal-dot" style="background:${pal.previewBg};box-shadow:inset 5px 0 0 ${pal.previewFg}"></span>
               <span class="pal-name">${escapeHtml(pal.name.split('/')[0].trim())}</span>
             </button>`
             )
             .join('')}
         </div>
+        ${
+          activeSpec.isCustom
+            ? `<button type="button" class="full-btn warn" id="btn-del-custom-pal" style="margin-top:4px">REMOVE CUSTOM PALETTE (${escapeHtml(activeSpec.name)}) ×</button>`
+            : ''
+        }
       </div>
     `;
   }
@@ -2308,10 +2355,31 @@ export class BricoleurStudio {
     });
 
     this.inspectorEl.querySelectorAll<HTMLButtonElement>('[data-pal]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        p.paletteId = btn.dataset.pal as BenchPaletteId;
+      btn.addEventListener('click', (ev) => {
+        const id = btn.dataset.pal as BenchPaletteId;
+        const spec = getBenchPalette(id);
+        if (ev.shiftKey && spec.isCustom) {
+          void removeCustomBenchPalette(id).then(() => {
+            if (p.paletteId === id) p.paletteId = 'paper-ink';
+            this.renderInspector();
+            commit(false);
+            showBenchToast('REMOVED CUSTOM BUS PALETTE');
+          });
+          return;
+        }
+        p.paletteId = id;
         this.renderInspector();
         commit(false);
+      });
+    });
+
+    this.inspectorEl.querySelector('#btn-del-custom-pal')?.addEventListener('click', () => {
+      const id = p.paletteId;
+      void removeCustomBenchPalette(id).then(() => {
+        p.paletteId = 'paper-ink';
+        this.renderInspector();
+        commit(false);
+        showBenchToast('REMOVED CUSTOM BUS PALETTE');
       });
     });
 
@@ -2721,7 +2789,15 @@ export class BricoleurStudio {
         void this.renderStage();
       }
       this.schedulePersist();
-      showBenchToast(`SAMPLED 5-TONE PALETTE ONTO PINBOARD`, { tone: 'signal' });
+      showBenchToast(`SAMPLED 5-TONE PALETTE ONTO PINBOARD`, {
+        tone: 'signal',
+        actionLabel: 'PUBLISH TO BUS ★',
+        onAction: () => {
+          void publishSwatchesAsBenchPalette(card.label, card.colors, 'bricoleur').then((pal) => {
+            showBenchToast(`PUBLISHED "${pal.name}" ACROSS BRUTALBENCH ★`, { tone: 'signal' });
+          });
+        },
+      });
     } catch {
       showBenchToast('COULD NOT SAMPLE PALETTE (CORS ERROR)', { tone: 'warn' });
     }
@@ -2828,36 +2904,31 @@ export class BricoleurStudio {
 
       // Omit sessionId so any already-open TESSELATOR tab refreshes its Transfer Tray
       // AND places the plate immediately into its selected cell.
-      const asset = await putBenchAsset({
-        kind: 'plate-image',
-        fromApp: 'bricoleur',
-        toApp: 'tesselator',
-        label: spec.label,
-        blob: payload.blob,
-        mimeType: payload.mimeType,
-        width: payload.width,
-        height: payload.height,
-      });
+      const res = await this.busController.sendToStudio(
+        'tesselator',
+        {
+          kind: 'plate-image',
+          label: spec.label,
+          blob: payload.blob,
+          mimeType: payload.mimeType,
+          width: payload.width,
+          height: payload.height,
+          paletteId: spec.prep.paletteId,
+          hasAlpha: spec.prep.mode === 'ink-lift' || spec.prep.mode === 'mimeo-vec',
+        },
+        { openTab }
+      );
 
       void this.refreshBenchAssets();
 
       if (openTab) {
-        const url = resolveSiblingUrl('tesselator', {
-          bench: asset.id,
-          from: 'bricoleur',
-        });
-        window.open(url, 'brutalbench-tessel');
         showBenchToast(`SENT "${spec.label}" TO TESSELATOR ↗`, { tone: 'signal' });
       } else {
         showBenchToast(`PUSHED "${spec.label}" TO TESSELATOR TRAY`, {
           tone: 'signal',
           actionLabel: 'OPEN TESSEL ↗',
           onAction: () => {
-            const url = resolveSiblingUrl('tesselator', {
-              bench: asset.id,
-              from: 'bricoleur',
-            });
-            window.open(url, 'brutalbench-tessel');
+            openOrFocusStudioWindow('tesselator', res.targetUrl);
           },
         });
       }
@@ -2879,24 +2950,19 @@ export class BricoleurStudio {
         scale: 2,
       });
 
-      const asset = await putBenchAsset({
-        kind: 'plate-image',
-        fromApp: 'bricoleur',
-        toApp: 'mimeographist',
-        sessionId: this.sessionId,
-        label: spec.label,
-        blob: payload.blob,
-        mimeType: payload.mimeType,
-        width: payload.width,
-        height: payload.height,
-      });
-
-      const url = resolveSiblingUrl('mimeographist', {
-        bench: asset.id,
-        session: this.sessionId,
-        from: 'bricoleur',
-      });
-      window.open(url, 'brutalbench-mimeo');
+      await this.busController.sendToStudio(
+        'mimeographist',
+        {
+          kind: 'plate-image',
+          label: spec.label,
+          blob: payload.blob,
+          mimeType: payload.mimeType,
+          width: payload.width,
+          height: payload.height,
+          paletteId: spec.prep.paletteId,
+        },
+        { openTab: true, expectReturn: true }
+      );
       showBenchToast(`SENT "${spec.label}" TO MIMEOGRAPHIST ↗`, { tone: 'signal' });
     } catch {
       showBenchToast('COULD NOT SEND PLATE TO MIMEOGRAPHIST (CORS ERROR)', { tone: 'warn' });
@@ -2905,31 +2971,23 @@ export class BricoleurStudio {
 
   private async initBenchHandoff(): Promise<void> {
     await this.refreshBenchAssets();
-    const hash = parseBenchHashParams(window.location.hash);
-    if (hash.bench) {
-      const incoming = await getBenchAsset(hash.bench);
-      if (incoming?.blob) {
-        await this.addBenchAssetSpecimen(incoming);
-      }
-    }
-
-    subscribeBenchEvents((ev) => {
-      if (ev.type !== 'asset-pushed' || !ev.id) return;
-      void this.refreshBenchAssets();
-      if (ev.fromApp === 'bricoleur') return;
-      if (ev.toApp && ev.toApp !== 'bricoleur') return;
-      if (ev.sessionId && ev.sessionId !== this.sessionId) return;
-
-      void getBenchAsset(ev.id).then((asset) => {
-        if (!asset?.blob) return;
-        void this.addBenchAssetSpecimen(asset);
-      });
+    this.busController = createStudioBusController({
+      appId: 'bricoleur',
+      onReceiveAsset: async (asset) => {
+        if (asset.blob) {
+          await this.addBenchAssetSpecimen(asset);
+        }
+      },
+      onAssetsChanged: () => {
+        void this.refreshBenchAssets();
+      },
     });
+    await this.busController.init();
   }
 
   private async refreshBenchAssets(): Promise<void> {
-    const all = await listBenchAssets();
-    this.benchAssets = all.filter((a) => Boolean(a.blob));
+    const all = await listBenchAssetMeta();
+    this.benchAssets = all.filter((a) => Boolean(a.hasBlob));
     if (this.drawerTab === 'bus') {
       this.renderDrawer();
     } else {
