@@ -37,6 +37,7 @@ import {
   SHUFFLE_SEEDS,
 } from '../archive/clients';
 import { CURATED_PACKS, CURATED_PLATES } from '../archive/curatedPacks';
+import { creditFromSpecimen, formatCreditLine, withCredits } from '../engine/credits';
 import {
   exportPreparedPlatePayload,
   extractSpecimenPalette,
@@ -1774,7 +1775,7 @@ export class BricoleurStudio {
           <div class="ctrl-label"><span>SPECIMEN LABEL</span><strong>${sel.naturalW}×${sel.naturalH}</strong></div>
           <input type="text" class="field-input" id="inp-item-label" value="${escapeAttr(sel.label)}" />
         </div>
-        <div class="meta-box">${srcLine}</div>
+        <div class="meta-box">${srcLine} · <a href="#" id="btn-copy-credit">COPY CREDIT</a></div>
         <div class="ctrl-row">
           <div class="ctrl-label"><span>BOARD PREVIEW</span></div>
           <div class="seg-row">
@@ -1907,6 +1908,14 @@ export class BricoleurStudio {
     `;
 
     // Wire Pinboard inspector events
+    this.inspectorEl.querySelector('#btn-copy-credit')?.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      if (sel?.kind !== 'specimen') return;
+      void copyTextToClipboard(formatCreditLine(creditFromSpecimen(sel))).then((ok) =>
+        showBenchToast(ok ? 'CREDIT COPIED' : 'COPY FAILED', { tone: ok ? 'signal' : 'warn' })
+      );
+    });
+
     const labelInp = this.inspectorEl.querySelector<HTMLInputElement>('#inp-item-label');
     if (labelInp && sel) {
       labelInp.addEventListener('input', () => {
@@ -2931,10 +2940,13 @@ export class BricoleurStudio {
     }
     try {
       const img = await this.loadSpecimenImage(spec);
-      const payload = await exportPreparedPlatePayload(img, spec.prep, spec.label, {
-        forceFormat: format,
-        scale: this.pngScale,
-      });
+      const payload = await withCredits(
+        await exportPreparedPlatePayload(img, spec.prep, spec.label, {
+          forceFormat: format,
+          scale: this.pngScale,
+        }),
+        [creditFromSpecimen(spec)]
+      );
       const slug = spec.label
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, '-')
@@ -2957,9 +2969,10 @@ export class BricoleurStudio {
     }
     try {
       const img = await this.loadSpecimenImage(spec);
-      const payload = await exportPreparedPlatePayload(img, spec.prep, spec.label, {
-        scale: 2,
-      });
+      const payload = await withCredits(
+        await exportPreparedPlatePayload(img, spec.prep, spec.label, { scale: 2 }),
+        [creditFromSpecimen(spec)]
+      );
 
       // Omit sessionId so any already-open TESSELATOR tab refreshes its Transfer Tray
       // AND places the plate immediately into its selected cell.
@@ -3004,10 +3017,13 @@ export class BricoleurStudio {
     }
     try {
       const img = await this.loadSpecimenImage(spec);
-      const payload = await exportPreparedPlatePayload(img, spec.prep, spec.label, {
-        forceFormat: 'png',
-        scale: 2,
-      });
+      const payload = await withCredits(
+        await exportPreparedPlatePayload(img, spec.prep, spec.label, {
+          forceFormat: 'png',
+          scale: 2,
+        }),
+        [creditFromSpecimen(spec)]
+      );
 
       await this.busController.sendToStudio(
         'mimeographist',
