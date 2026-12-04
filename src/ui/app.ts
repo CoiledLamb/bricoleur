@@ -37,7 +37,14 @@ import {
   SHUFFLE_SEEDS,
 } from '../archive/clients';
 import { CURATED_PACKS, CURATED_PLATES } from '../archive/curatedPacks';
-import { creditFromSpecimen, formatCreditLine, withCredits } from '../engine/credits';
+import { creditFromSpecimen, formatCreditLine, formatCreditsText, withCredits } from '../engine/credits';
+import {
+  buildCollageSvg,
+  collectCollageCredits,
+  type CollagePlateSource,
+  getCollageSize,
+  rasterizeCollage,
+} from '../engine/collage';
 import {
   exportPreparedPlatePayload,
   extractSpecimenPalette,
@@ -64,6 +71,12 @@ import {
   BoardDocument,
   BoardItem,
   clonePrep,
+  COLLAGE_SIZES,
+  type CollageBlend,
+  type CollageDocument,
+  type CollageLayer,
+  type CollageSizeId,
+  createDefaultCollage,
   createDefaultPrep,
   CropAspectId,
   ForageCorpus,
@@ -80,6 +93,15 @@ import {
 
 type DrawerTab = 'forage' | 'curated' | 'relay' | 'bus';
 type SectionId = 'sec1' | 'sec2' | 'sec3' | 'sec4';
+
+const COLLAGE_PAPERS: [string, string][] = [
+  ['none', 'NONE'],
+  ['#ebe7df', 'CREAM'],
+  ['#ffffff', 'WHITE'],
+  ['#e6d3a8', 'MANILA'],
+  ['#d6d2c8', 'NEWSPRINT'],
+  ['#0b0b0a', 'BLACK'],
+];
 
 const BOARD_W = 1920;
 const BOARD_H = 1280;
@@ -163,6 +185,9 @@ export class BricoleurStudio {
   private splitPct = 50;
   private labBackdrop: LabBackdropMode = 'checker';
   private labDocSize = { width: 720, height: 900 };
+
+  // Collage state
+  private collageSel: string | null = null;
 
   // Pull-up foraging drawer state
   private stripMode: 'collapsed' | 'strip' | 'expanded' = 'strip';
@@ -267,6 +292,10 @@ export class BricoleurStudio {
               <span class="code">02</span>
               <span>PLATE LAB</span>
             </button>
+            <button class="mode-tab" data-mode="collage" title="Compose prepared plates on a sized artboard (3)">
+              <span class="code">03</span>
+              <span>COLLAGE</span>
+            </button>
           </nav>
           <div class="export-actions">
             <button class="btn" id="btn-save-json" title="Save portable .bricoleur.json board">JSON</button>
@@ -329,17 +358,24 @@ export class BricoleurStudio {
     this.viewport = createViewportController({
       stageEl: this.stageEl,
       surfaceEl: this.surfaceEl,
-      getDocSize: () =>
-        this.mode === 'pinboard'
-          ? { width: BOARD_W, height: BOARD_H }
-          : { width: this.labDocSize.width, height: this.labDocSize.height },
+      getDocSize: () => {
+        if (this.mode === 'pinboard') return { width: BOARD_W, height: BOARD_H };
+        if (this.mode === 'collage') {
+          const sz = getCollageSize(this.collage);
+          return { width: sz.w, height: sz.h };
+        }
+        return { width: this.labDocSize.width, height: this.labDocSize.height };
+      },
       onChange: (st) => {
         this.zoomReadoutEl.textContent = `${Math.round(st.zoom * 100)}%`;
+        // Lets on-canvas handles stay a constant screen size at any zoom
+        this.surfaceEl.style.setProperty('--inv-zoom', String(1 / Math.max(0.05, st.zoom)));
       },
       canStartPan: (ev) => {
         const target = ev.target as HTMLElement | null;
         return (
           !target?.closest('.board-card') &&
+          !target?.closest('.collage-layer') &&
           !target?.closest('.crop-box') &&
           !target?.closest('.lab-split-line') &&
           !target?.closest('.viewport-zoom-controls')
@@ -381,6 +417,15 @@ export class BricoleurStudio {
 
     // Click bare viewport to deselect in pinboard mode
     this.stageEl.addEventListener('pointerdown', (ev) => {
+      if (
+        this.mode === 'collage' &&
+        ev.button === 0 &&
+        this.collageSel !== null &&
+        (ev.target === this.stageEl || (ev.target as HTMLElement).classList.contains('collage-board'))
+      ) {
+        this.selectCollageLayer(null);
+        return;
+      }
       if (this.mode === 'pinboard' && ev.target === this.stageEl && ev.button === 0) {
         if (this.selectedId !== null) {
           this.selectedId = null;
@@ -469,10 +514,14 @@ export class BricoleurStudio {
         }
       }
 
+      if (this.mode === 'collage' && this.handleCollageKey(ev)) return;
+
       if (ev.key === '1') {
         this.setMode('pinboard');
       } else if (ev.key === '2') {
         this.setMode('lab');
+      } else if (ev.key === '3') {
+        this.setMode('collage');
       } else if (ev.key === 'a' || ev.key === 'A') {
         this.setStripMode(this.stripMode === 'expanded' ? 'strip' : 'expanded');
       } else if (ev.key === '0') {
@@ -588,6 +637,7 @@ export class BricoleurStudio {
         </div>
         <div class="stage-toolbar-right">
           <button class="tool-btn signal" id="tb-open-lab" ${hasSpec ? '' : 'disabled'} title="Open selected specimen in Plate Lab (2)">PREP IN LAB →</button>
+          <button class="tool-btn" id="tb-add-collage" ${hasSpec ? '' : 'disabled'} title="Place the selected plate on the collage artboard (3)">+ COLLAGE</button>
           <button class="tool-btn" id="tb-open-tessel" ${hasSpec ? '' : 'disabled'} title="Push active plate &amp; open TESSELATOR">TESSEL ↗</button>
           <button class="tool-btn" id="tb-open-mimeo" ${hasSpec ? '' : 'disabled'} title="Send active plate to MIMEOGRAPHIST density engine">MIMEO ↗</button>
           <button class="tool-btn" id="tb-theme" title="Toggle Darkroom / Paper Light UI">${themeLabel}</button>
@@ -608,6 +658,33 @@ export class BricoleurStudio {
         showBenchToast('PINBOARD RESET');
       });
       this.q('#tb-open-lab').addEventListener('click', () => this.setMode('lab'));
+      this.q('#tb-add-collage').addEventListener('click', () => {
+        const spec = this.getActiveSpecimen();
+        if (spec) this.addSpecimenToCollage(spec, true);
+      });
+    } else if (this.mode === 'collage') {
+      const sel = this.getCollageLayer();
+      this.toolbarEl.innerHTML = `
+        <div class="stage-toolbar-left">
+          <button class="tool-btn" id="tb-back-board" title="Return to spatial pinboard (1)">← PINBOARD</button>
+          <button class="tool-btn" id="tb-col-lab" ${sel ? '' : 'disabled'} title="Edit the selected layer's plate in Plate Lab">EDIT PLATE →</button>
+          <button class="tool-btn" id="tb-col-clear" ${this.collage.layers.length ? '' : 'disabled'} title="Remove every layer from the artboard">CLEAR</button>
+        </div>
+        <div class="stage-toolbar-right">
+          <button class="tool-btn signal" id="tb-open-tessel" title="Send the collage to TESSELATOR as one plate">TESSEL ↗</button>
+          <button class="tool-btn" id="tb-open-mimeo" title="Send the collage to MIMEOGRAPHIST for print decay">MIMEO ↗</button>
+          <button class="tool-btn" id="tb-theme" title="Toggle Darkroom / Paper Light UI">${themeLabel}</button>
+        </div>
+      `;
+      this.q('#tb-back-board').addEventListener('click', () => this.setMode('pinboard'));
+      this.q('#tb-col-lab').addEventListener('click', () => this.editCollageLayerPlate());
+      this.q('#tb-col-clear').addEventListener('click', () => {
+        if (!window.confirm('Remove every layer from the collage? Board plates stay.')) return;
+        this.collage.layers = [];
+        this.collageSel = null;
+        this.schedulePersist();
+        this.renderAll();
+      });
     } else {
       const bgLabels: Record<LabBackdropMode, string> = {
         checker: 'BG: ALPHA',
@@ -694,6 +771,12 @@ export class BricoleurStudio {
 
     if (this.mode === 'pinboard') {
       this.renderPinboardStage(token);
+      if (fitAfter) requestAnimationFrame(() => this.viewport.fit());
+      return;
+    }
+
+    if (this.mode === 'collage') {
+      this.renderCollageStage(token);
       if (fitAfter) requestAnimationFrame(() => this.viewport.fit());
       return;
     }
@@ -1729,6 +1812,8 @@ export class BricoleurStudio {
   private renderInspector(): void {
     if (this.mode === 'pinboard') {
       this.renderPinboardInspector();
+    } else if (this.mode === 'collage') {
+      this.renderCollageInspector();
     } else {
       this.renderLabInspector();
     }
@@ -2873,6 +2958,9 @@ export class BricoleurStudio {
 
   private removeBoardItem(id: string): void {
     this.doc.items = this.doc.items.filter((it) => it.id !== id);
+    if (this.doc.collage) {
+      this.doc.collage.layers = this.doc.collage.layers.filter((l) => l.specId !== id);
+    }
     if (this.selectedId === id) {
       this.selectedId = this.doc.items[0]?.id ?? null;
     }
@@ -2933,6 +3021,10 @@ export class BricoleurStudio {
   }
 
   private async downloadActivePlate(format: 'png' | 'svg'): Promise<void> {
+    if (this.mode === 'collage') {
+      await this.downloadCollage(format);
+      return;
+    }
     const spec = this.getActiveSpecimen();
     if (!spec) {
       showBenchToast('SELECT A SPECIMEN FIRST', { tone: 'warn' });
@@ -2962,6 +3054,10 @@ export class BricoleurStudio {
   }
 
   private async pushActiveToTesselator(openTab: boolean): Promise<void> {
+    if (this.mode === 'collage') {
+      await this.sendCollage('tesselator', openTab);
+      return;
+    }
     const spec = this.getActiveSpecimen();
     if (!spec) {
       showBenchToast('SELECT A SPECIMEN FIRST', { tone: 'warn' });
@@ -3010,6 +3106,10 @@ export class BricoleurStudio {
   }
 
   private async sendActiveToMimeographist(): Promise<void> {
+    if (this.mode === 'collage') {
+      await this.sendCollage('mimeographist', true);
+      return;
+    }
     const spec = this.getActiveSpecimen();
     if (!spec) {
       showBenchToast('SELECT A SPECIMEN FIRST', { tone: 'warn' });
@@ -3071,11 +3171,579 @@ export class BricoleurStudio {
     }
   }
 
+  /* ==================== COLLAGE ==================== */
+
+  private get collage(): CollageDocument {
+    if (!this.doc.collage) this.doc.collage = createDefaultCollage();
+    return this.doc.collage;
+  }
+
+  private getCollageLayer(): CollageLayer | null {
+    if (!this.collageSel) return null;
+    return this.collage.layers.find((l) => l.id === this.collageSel) ?? null;
+  }
+
+  private findSpecimen(id: string): SpecimenCard | null {
+    return (
+      this.doc.items.find((it): it is SpecimenCard => it.kind === 'specimen' && it.id === id) ?? null
+    );
+  }
+
+  private addSpecimenToCollage(spec: SpecimenCard, switchMode: boolean): void {
+    const { w, h } = getCollageSize(this.collage);
+    const n = this.collage.layers.length;
+    const layer: CollageLayer = {
+      id: createBenchId('layer'),
+      specId: spec.id,
+      cx: Math.round(w / 2 + ((n % 5) - 2) * w * 0.06),
+      cy: Math.round(h / 2 + ((n % 3) - 1) * h * 0.06),
+      w: Math.round(w * 0.5),
+      rotation: 0,
+      flipX: false,
+      opacity: 1,
+      blend: hasTransparentPaper(spec.prep.mode) ? 'normal' : 'multiply',
+    };
+    this.collage.layers.push(layer);
+    this.collageSel = layer.id;
+    this.schedulePersist();
+    if (switchMode) {
+      this.setMode('collage');
+    } else {
+      this.renderAll();
+    }
+    showBenchToast(`PLACED "${spec.label}" ON COLLAGE`, { tone: 'signal' });
+  }
+
+  private selectCollageLayer(id: string | null): void {
+    this.collageSel = id;
+    this.surfaceEl.querySelectorAll<HTMLElement>('.collage-layer').forEach((el) => {
+      el.classList.toggle('selected', el.dataset.layerId === id);
+    });
+    const layer = this.getCollageLayer();
+    if (layer) this.doc.activeSpecimenId = layer.specId;
+    this.renderToolbar();
+    this.renderInspector();
+  }
+
+  private editCollageLayerPlate(): void {
+    const layer = this.getCollageLayer();
+    if (!layer) return;
+    this.selectedId = layer.specId;
+    this.doc.activeSpecimenId = layer.specId;
+    this.setMode('lab');
+  }
+
+  private applyCollageLayerStyle(el: HTMLElement, layer: CollageLayer): void {
+    el.style.left = `${layer.cx}px`;
+    el.style.top = `${layer.cy}px`;
+    el.style.width = `${layer.w}px`;
+    el.style.transform = `translate(-50%, -50%) rotate(${layer.rotation}deg)`;
+    el.style.opacity = String(layer.opacity);
+    el.style.mixBlendMode = layer.blend;
+    const img = el.querySelector<HTMLElement>('img');
+    if (img) img.style.transform = layer.flipX ? 'scaleX(-1)' : '';
+  }
+
+  private renderCollageStage(token: number): void {
+    const doc = this.collage;
+    const { w, h } = getCollageSize(doc);
+    this.surfaceEl.style.width = `${w}px`;
+    this.surfaceEl.style.height = `${h}px`;
+    const paper = doc.paper === 'none' ? '' : `background:${doc.paper}`;
+    this.surfaceEl.innerHTML = `
+      <div class="collage-board${doc.paper === 'none' ? ' checker-bg' : ''}" style="width:${w}px;height:${h}px;${paper}">
+        ${
+          doc.layers.length === 0
+            ? `<div class="collage-empty"><strong>EMPTY ARTBOARD</strong>Pick plates under <b>ADD PLATES</b> in the inspector, or select a plate on the pinboard and press <b>+ COLLAGE</b>.</div>`
+            : ''
+        }
+      </div>
+    `;
+    const board = this.surfaceEl.querySelector<HTMLElement>('.collage-board')!;
+
+    doc.layers.forEach((layer) => {
+      const spec = this.findSpecimen(layer.specId);
+      if (!spec) return;
+      const el = document.createElement('div');
+      el.className = `collage-layer${layer.id === this.collageSel ? ' selected' : ''}`;
+      el.dataset.layerId = layer.id;
+      el.innerHTML = `
+        <img alt="${escapeAttr(spec.label)}" draggable="false" />
+        <div class="cl-handle cl-rotate" title="Drag to rotate (shift snaps 15°)"></div>
+        <div class="cl-handle cl-resize" title="Drag to scale"></div>
+      `;
+      this.applyCollageLayerStyle(el, layer);
+      board.appendChild(el);
+      this.bindCollageLayerDrag(el, layer);
+
+      const imgEl = el.querySelector<HTMLImageElement>('img')!;
+      void this.loadSpecimenImage(spec)
+        .then((img) => {
+          if (token !== this.stageRenderToken) return;
+          imgEl.src = renderPreparedPlatePreview(img, spec.prep, spec.label, 1100).dataUrl;
+        })
+        .catch(() => {
+          el.classList.add('broken');
+        });
+    });
+  }
+
+  private bindCollageLayerDrag(el: HTMLElement, layer: CollageLayer): void {
+    el.addEventListener('pointerdown', (ev) => {
+      if (ev.button !== 0) return;
+      ev.stopPropagation();
+      ev.preventDefault();
+      if (this.collageSel !== layer.id) this.selectCollageLayer(layer.id);
+
+      const target = ev.target as HTMLElement;
+      const mode = target.classList.contains('cl-rotate')
+        ? 'rotate'
+        : target.classList.contains('cl-resize')
+          ? 'resize'
+          : 'move';
+
+      const rect = el.getBoundingClientRect();
+      const cxClient = rect.left + rect.width / 2;
+      const cyClient = rect.top + rect.height / 2;
+      const startAngle = Math.atan2(ev.clientY - cyClient, ev.clientX - cxClient);
+      const startDist = Math.max(4, Math.hypot(ev.clientX - cxClient, ev.clientY - cyClient));
+      const startRot = layer.rotation;
+      const startW = layer.w;
+      let lastX = ev.clientX;
+      let lastY = ev.clientY;
+
+      const onMove = (me: PointerEvent) => {
+        if (mode === 'move') {
+          const zoom = this.viewport.getState().zoom || 1;
+          layer.cx = Math.round(layer.cx + (me.clientX - lastX) / zoom);
+          layer.cy = Math.round(layer.cy + (me.clientY - lastY) / zoom);
+          lastX = me.clientX;
+          lastY = me.clientY;
+        } else if (mode === 'rotate') {
+          const a = Math.atan2(me.clientY - cyClient, me.clientX - cxClient);
+          let deg = startRot + ((a - startAngle) * 180) / Math.PI;
+          deg = ((((deg + 180) % 360) + 360) % 360) - 180;
+          if (me.shiftKey) deg = Math.round(deg / 15) * 15;
+          layer.rotation = Math.round(deg * 10) / 10;
+        } else {
+          const d = Math.hypot(me.clientX - cxClient, me.clientY - cyClient);
+          layer.w = clampRange(Math.round((startW * d) / startDist), 24, 6000);
+        }
+        this.applyCollageLayerStyle(el, layer);
+      };
+
+      const onUp = () => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        this.schedulePersist();
+        this.renderInspector();
+      };
+
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+    });
+  }
+
+  /** Returns true when the key was a collage command. */
+  private handleCollageKey(ev: KeyboardEvent): boolean {
+    const layer = this.getCollageLayer();
+    if (ev.key === 'Escape' && layer) {
+      this.selectCollageLayer(null);
+      return true;
+    }
+    if (!layer) return false;
+    const step = ev.shiftKey ? 10 : 1;
+    const nudge: Record<string, [number, number]> = {
+      ArrowLeft: [-step, 0],
+      ArrowRight: [step, 0],
+      ArrowUp: [0, -step],
+      ArrowDown: [0, step],
+    };
+    if (nudge[ev.key]) {
+      layer.cx += nudge[ev.key][0];
+      layer.cy += nudge[ev.key][1];
+      const el = this.surfaceEl.querySelector<HTMLElement>(`[data-layer-id="${layer.id}"]`);
+      if (el) this.applyCollageLayerStyle(el, layer);
+      this.schedulePersist();
+      return true;
+    }
+    if (ev.key === 'Delete' || ev.key === 'Backspace') {
+      this.removeCollageLayer(layer.id);
+      return true;
+    }
+    if (ev.key === ']' || ev.key === '[') {
+      this.moveCollageLayer(layer.id, ev.key === ']' ? 'front' : 'back');
+      return true;
+    }
+    return false;
+  }
+
+  private removeCollageLayer(id: string): void {
+    this.collage.layers = this.collage.layers.filter((l) => l.id !== id);
+    if (this.collageSel === id) this.collageSel = null;
+    this.schedulePersist();
+    this.renderAll();
+  }
+
+  private moveCollageLayer(id: string, to: 'front' | 'back'): void {
+    const layers = this.collage.layers;
+    const i = layers.findIndex((l) => l.id === id);
+    if (i < 0) return;
+    const [l] = layers.splice(i, 1);
+    if (to === 'front') layers.push(l);
+    else layers.unshift(l);
+    this.schedulePersist();
+    void this.renderStage();
+  }
+
+  private renderCollageInspector(): void {
+    const doc = this.collage;
+    const layer = this.getCollageLayer();
+    const dis = layer ? '' : 'disabled';
+    const l: CollageLayer = layer ?? {
+      id: '',
+      specId: '',
+      cx: 0,
+      cy: 0,
+      w: 0,
+      rotation: 0,
+      flipX: false,
+      opacity: 1,
+      blend: 'normal',
+    };
+    const layerSpec = layer ? this.findSpecimen(layer.specId) : null;
+    const specimens = this.doc.items.filter((it): it is SpecimenCard => it.kind === 'specimen');
+    const used = new Set(doc.layers.map((x) => x.specId));
+    const credits = collectCollageCredits(
+      doc.layers.map((x) => this.findSpecimen(x.specId)).filter((x): x is SpecimenCard => Boolean(x))
+    );
+
+    this.inspectorEl.innerHTML = `
+      <div class="section${this.openSections.sec1 ? '' : ' collapsed'}">
+        <div class="section-head" data-toggle-sec="sec1">
+          <div class="section-head-left">
+            <span class="section-title">01 ARTBOARD</span>
+            <span class="section-badge">${COLLAGE_SIZES[doc.size].w}×${COLLAGE_SIZES[doc.size].h}</span>
+          </div>
+        </div>
+        <div class="section-body">
+          <div class="ctrl-row">
+            <div class="ctrl-label"><span>SIZE</span></div>
+            <div class="chip-grid">
+              ${(Object.keys(COLLAGE_SIZES) as CollageSizeId[])
+                .map(
+                  (id) =>
+                    `<button type="button" class="seg-btn${doc.size === id ? ' active' : ''}" data-csize="${id}">${COLLAGE_SIZES[id].label}</button>`
+                )
+                .join('')}
+            </div>
+          </div>
+          <div class="ctrl-row">
+            <div class="ctrl-label"><span>PAPER</span></div>
+            <div class="chip-grid">
+              ${COLLAGE_PAPERS.map(
+                ([hex, lbl]) =>
+                  `<button type="button" class="seg-btn paper-chip${doc.paper === hex ? ' active' : ''}" data-cpaper="${hex}">${
+                    hex === 'none' ? '' : `<i style="background:${hex}"></i>`
+                  }${lbl}</button>`
+              ).join('')}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="section${this.openSections.sec2 ? '' : ' collapsed'}">
+        <div class="section-head" data-toggle-sec="sec2">
+          <div class="section-head-left">
+            <span class="section-title">02 LAYER</span>
+            <span class="section-badge">${layerSpec ? escapeHtml(layerSpec.label) : 'NONE SELECTED'}</span>
+          </div>
+        </div>
+        <div class="section-body">
+          <div class="ctrl-row">
+            <div class="ctrl-label"><span>ROTATION</span><strong id="val-crot">${Math.round(l.rotation)}°</strong></div>
+            <input type="range" class="slider" id="rng-crot" min="-180" max="180" step="1" value="${l.rotation}" ${dis} />
+          </div>
+          <div class="ctrl-row">
+            <div class="ctrl-label"><span>OPACITY</span><strong id="val-cop">${Math.round(l.opacity * 100)}%</strong></div>
+            <input type="range" class="slider" id="rng-cop" min="0.05" max="1" step="0.01" value="${l.opacity}" ${dis} />
+          </div>
+          <div class="ctrl-row">
+            <div class="ctrl-label"><span>BLEND</span></div>
+            <div class="seg-row">
+              ${(
+                [
+                  ['normal', 'NORMAL'],
+                  ['multiply', 'MULTIPLY'],
+                  ['screen', 'SCREEN'],
+                  ['difference', 'DIFF'],
+                ] as const
+              )
+                .map(
+                  ([b, lbl]) =>
+                    `<button type="button" class="seg-btn${layer && l.blend === b ? ' active' : ''}" data-cblend="${b}" ${dis}>${lbl}</button>`
+                )
+                .join('')}
+            </div>
+          </div>
+          <div class="btn-grid-3">
+            <button type="button" class="full-btn${l.flipX ? ' outline-signal' : ''}" id="col-flip" ${dis}>FLIP</button>
+            <button type="button" class="full-btn" id="col-back" ${dis} title="Send to back ([)">TO BACK</button>
+            <button type="button" class="full-btn" id="col-front" ${dis} title="Bring to front (])">TO FRONT</button>
+          </div>
+          <div class="btn-grid-3">
+            <button type="button" class="full-btn" id="col-dup" ${dis}>DUPLICATE</button>
+            <button type="button" class="full-btn" id="col-edit" ${dis}>EDIT PLATE</button>
+            <button type="button" class="full-btn warn" id="col-del" ${dis} title="Remove layer (Delete)">REMOVE</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="section${this.openSections.sec3 ? '' : ' collapsed'}">
+        <div class="section-head" data-toggle-sec="sec3">
+          <div class="section-head-left">
+            <span class="section-title">03 ADD PLATES</span>
+            <span class="section-badge">${specimens.length} ON BOARD</span>
+          </div>
+        </div>
+        <div class="section-body">
+          ${
+            specimens.length === 0
+              ? `<div class="meta-box">No plates on the pinboard yet. Forage or upload some first.</div>`
+              : `<div class="collage-plate-grid">
+                  ${specimens
+                    .map(
+                      (sp) => `
+                    <button type="button" class="collage-plate-pick${used.has(sp.id) ? ' used' : ''}" data-cadd="${escapeAttr(sp.id)}" title="Place ${escapeAttr(sp.label)}">
+                      <img alt="" data-cthumb="${escapeAttr(sp.id)}" />
+                      <span>${escapeHtml(sp.label)}</span>
+                    </button>`
+                    )
+                    .join('')}
+                </div>`
+          }
+        </div>
+      </div>
+
+      <div class="section${this.openSections.sec4 ? '' : ' collapsed'}">
+        <div class="section-head" data-toggle-sec="sec4">
+          <div class="section-head-left">
+            <span class="section-title">04 OUTPUT</span>
+            <span class="section-badge">${this.pngScale}× PNG</span>
+          </div>
+        </div>
+        <div class="section-body">
+          <div class="btn-grid-2">
+            <button type="button" class="full-btn" id="col-dl-png" ${doc.layers.length ? '' : 'disabled'}>EXPORT .PNG</button>
+            <button type="button" class="full-btn" id="col-dl-svg" ${doc.layers.length ? '' : 'disabled'}>EXPORT .SVG</button>
+          </div>
+          <div class="btn-grid-2">
+            <button type="button" class="full-btn outline-signal" id="col-tessel" ${doc.layers.length ? '' : 'disabled'}>SEND TESSEL ↗</button>
+            <button type="button" class="full-btn" id="col-mimeo" ${doc.layers.length ? '' : 'disabled'}>SEND MIMEO ↗</button>
+          </div>
+          <div class="ctrl-row">
+            <div class="ctrl-label"><span>CREDITS</span><a href="#" id="col-copy-credits">COPY</a></div>
+            <div class="meta-box collage-credits">${
+              credits.length ? escapeHtml(formatCreditsText(credits)).replace(/\n/g, '<br/>') : 'Credits for every plate you place show up here and ride along inside each export.'
+            }</div>
+          </div>
+        </div>
+      </div>
+    `;
+
+    // Thumbnails for the plate picker
+    this.inspectorEl.querySelectorAll<HTMLImageElement>('[data-cthumb]').forEach((imgEl) => {
+      const sp = this.findSpecimen(imgEl.dataset.cthumb || '');
+      if (!sp) return;
+      void this.loadSpecimenImage(sp)
+        .then((img) => {
+          imgEl.src = sp.showPrepped
+            ? renderPreparedPlatePreview(img, sp.prep, sp.label, 640).dataUrl
+            : img.src;
+        })
+        .catch(() => {
+          if (sp.source.kind === 'archive' && sp.source.thumbUrl) {
+            imgEl.src = resolveFetchableImageUrl(sp.source.thumbUrl);
+          }
+        });
+    });
+
+    this.wireCollageInspector(layer);
+  }
+
+  private wireCollageInspector(layer: CollageLayer | null): void {
+    const q = <T extends HTMLElement = HTMLElement>(sel: string) =>
+      this.inspectorEl.querySelector<T>(sel);
+    const layerEl = () =>
+      layer ? this.surfaceEl.querySelector<HTMLElement>(`[data-layer-id="${layer.id}"]`) : null;
+    const restyle = () => {
+      const el = layerEl();
+      if (el && layer) this.applyCollageLayerStyle(el, layer);
+      this.schedulePersist();
+    };
+
+    this.inspectorEl.querySelectorAll<HTMLButtonElement>('[data-csize]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const prev = getCollageSize(this.collage);
+        this.collage.size = btn.dataset.csize as CollageSizeId;
+        const next = getCollageSize(this.collage);
+        // Keep the composition where it was, relative to the artboard
+        const k = Math.min(next.w / prev.w, next.h / prev.h);
+        for (const l of this.collage.layers) {
+          l.cx = Math.round((l.cx / prev.w) * next.w);
+          l.cy = Math.round((l.cy / prev.h) * next.h);
+          l.w = Math.round(l.w * k);
+        }
+        this.schedulePersist();
+        this.renderAll(true);
+      });
+    });
+
+    this.inspectorEl.querySelectorAll<HTMLButtonElement>('[data-cpaper]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.collage.paper = btn.dataset.cpaper || 'none';
+        this.schedulePersist();
+        this.renderInspector();
+        void this.renderStage();
+      });
+    });
+
+    this.inspectorEl.querySelectorAll<HTMLButtonElement>('[data-cadd]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const sp = this.findSpecimen(btn.dataset.cadd || '');
+        if (sp) this.addSpecimenToCollage(sp, false);
+      });
+    });
+
+    if (layer) {
+      this.bindSlider('#rng-crot', '#val-crot', (v) => {
+        layer.rotation = v;
+        restyle();
+      }, (v) => `${Math.round(v)}°`);
+      this.bindSlider('#rng-cop', '#val-cop', (v) => {
+        layer.opacity = v;
+        restyle();
+      }, (v) => `${Math.round(v * 100)}%`);
+      this.inspectorEl.querySelectorAll<HTMLButtonElement>('[data-cblend]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          layer.blend = btn.dataset.cblend as CollageBlend;
+          restyle();
+          this.renderInspector();
+        });
+      });
+      q('#col-flip')?.addEventListener('click', () => {
+        layer.flipX = !layer.flipX;
+        restyle();
+        this.renderInspector();
+      });
+      q('#col-back')?.addEventListener('click', () => this.moveCollageLayer(layer.id, 'back'));
+      q('#col-front')?.addEventListener('click', () => this.moveCollageLayer(layer.id, 'front'));
+      q('#col-dup')?.addEventListener('click', () => {
+        const copy: CollageLayer = { ...layer, id: createBenchId('layer'), cx: layer.cx + 40, cy: layer.cy + 40 };
+        this.collage.layers.push(copy);
+        this.collageSel = copy.id;
+        this.schedulePersist();
+        this.renderAll();
+      });
+      q('#col-edit')?.addEventListener('click', () => this.editCollageLayerPlate());
+      q('#col-del')?.addEventListener('click', () => this.removeCollageLayer(layer.id));
+    }
+
+    q('#col-dl-png')?.addEventListener('click', () => void this.downloadCollage('png'));
+    q('#col-dl-svg')?.addEventListener('click', () => void this.downloadCollage('svg'));
+    q('#col-tessel')?.addEventListener('click', () => void this.sendCollage('tesselator', true));
+    q('#col-mimeo')?.addEventListener('click', () => void this.sendCollage('mimeographist', true));
+    q('#col-copy-credits')?.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      const specs = this.collage.layers
+        .map((x) => this.findSpecimen(x.specId))
+        .filter((x): x is SpecimenCard => Boolean(x));
+      void copyTextToClipboard(formatCreditsText(collectCollageCredits(specs))).then((ok) =>
+        showBenchToast(ok ? 'CREDITS COPIED' : 'COPY FAILED', { tone: ok ? 'signal' : 'warn' })
+      );
+    });
+  }
+
+  private async buildCollageExport(): Promise<{
+    svg: string;
+    width: number;
+    height: number;
+    credits: ReturnType<typeof collectCollageCredits>;
+  }> {
+    const plates = new Map<string, CollagePlateSource>();
+    for (const layer of this.collage.layers) {
+      if (plates.has(layer.specId)) continue;
+      const spec = this.findSpecimen(layer.specId);
+      if (!spec) continue;
+      const img = await this.loadSpecimenImage(spec);
+      const payload = await exportPreparedPlatePayload(img, spec.prep, spec.label, { scale: 2 });
+      plates.set(spec.id, { spec, payload });
+    }
+    return buildCollageSvg(this.collage, plates);
+  }
+
+  private async downloadCollage(format: 'png' | 'svg'): Promise<void> {
+    if (this.collage.layers.length === 0) {
+      showBenchToast('ADD A PLATE TO THE COLLAGE FIRST', { tone: 'warn' });
+      return;
+    }
+    try {
+      const built = await this.buildCollageExport();
+      const size = this.collage.size;
+      if (format === 'svg') {
+        downloadBlob(
+          `bricoleur-collage-${size}.svg`,
+          new Blob([built.svg], { type: 'image/svg+xml;charset=utf-8' })
+        );
+        showBenchToast(`EXPORTED COLLAGE .SVG (${built.width}×${built.height})`, { tone: 'signal' });
+      } else {
+        const blob = await rasterizeCollage(built.svg, built.width, built.height, this.pngScale, built.credits);
+        downloadBlob(`bricoleur-collage-${size}@${this.pngScale}x.png`, blob);
+        showBenchToast(
+          `EXPORTED COLLAGE .PNG (${built.width * this.pngScale}×${built.height * this.pngScale})`,
+          { tone: 'signal' }
+        );
+      }
+    } catch {
+      showBenchToast('COLLAGE EXPORT FAILED (CHECK PLATE CORS)', { tone: 'warn' });
+    }
+  }
+
+  private async sendCollage(target: 'tesselator' | 'mimeographist', openTab: boolean): Promise<void> {
+    if (this.collage.layers.length === 0) {
+      showBenchToast('ADD A PLATE TO THE COLLAGE FIRST', { tone: 'warn' });
+      return;
+    }
+    try {
+      const built = await this.buildCollageExport();
+      const blob = await rasterizeCollage(built.svg, built.width, built.height, 2, built.credits);
+      await this.busController.sendToStudio(
+        target,
+        {
+          kind: 'plate-image',
+          label: `COLLAGE ${COLLAGE_SIZES[this.collage.size].label}`,
+          blob,
+          mimeType: 'image/png',
+          width: built.width * 2,
+          height: built.height * 2,
+          hasAlpha: this.collage.paper === 'none',
+        },
+        target === 'mimeographist' ? { openTab, expectReturn: true } : { openTab }
+      );
+      showBenchToast(`SENT COLLAGE TO ${target.toUpperCase()} ↗`, { tone: 'signal' });
+    } catch {
+      showBenchToast(`COULD NOT SEND COLLAGE TO ${target.toUpperCase()}`, { tone: 'warn' });
+    }
+  }
+
   private updateHud(activeSpecOverride?: SpecimenCard): void {
     const specimens = this.doc.items.filter((i) => i.kind === 'specimen').length;
     const spec = activeSpecOverride ?? this.getActiveSpecimen();
 
-    if (this.mode === 'pinboard') {
+    if (this.mode === 'collage') {
+      const sz = COLLAGE_SIZES[this.collage.size];
+      this.hudLeftEl.innerHTML = `MODE <strong>03 COLLAGE</strong> · <strong>${sz.label}</strong> ${sz.w}×${sz.h} · LAYERS <strong>${this.collage.layers.length}</strong>`;
+    } else if (this.mode === 'pinboard') {
       this.hudLeftEl.innerHTML = `MODE <strong>01 PINBOARD</strong> · SPECIMENS <strong>${specimens}</strong> · CARDS <strong>${this.doc.items.length}</strong>`;
     } else if (spec) {
       const cw = Math.round(spec.naturalW * spec.prep.crop.w);

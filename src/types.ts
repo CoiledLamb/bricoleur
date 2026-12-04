@@ -1,6 +1,6 @@
 import type { BenchPaletteId } from 'brutalbench/palettes';
 
-export type WorkspaceMode = 'pinboard' | 'lab';
+export type WorkspaceMode = 'pinboard' | 'lab' | 'collage';
 
 export type PlateTreatmentMode = 'original' | 'ink-lift' | 'duotone' | 'mimeo-vec' | 'trace';
 
@@ -132,11 +132,51 @@ export interface SwatchCard {
 
 export type BoardItem = SpecimenCard | NoteCard | SwatchCard;
 
+export type CollageSizeId = 'a5' | 'tabloid' | 'square' | 'portrait' | 'wide';
+
+export const COLLAGE_SIZES: Record<CollageSizeId, { label: string; w: number; h: number }> = {
+  a5: { label: 'A5 ZINE', w: 1240, h: 1754 },
+  tabloid: { label: '11×17 POSTER', w: 1100, h: 1700 },
+  square: { label: '12" SLEEVE', w: 1500, h: 1500 },
+  portrait: { label: '4:5 POST', w: 1200, h: 1500 },
+  wide: { label: '16:9 SCREEN', w: 1920, h: 1080 },
+};
+
+export type CollageBlend = 'normal' | 'multiply' | 'screen' | 'difference';
+
+/** A placed copy of a board specimen. It references the specimen, so lab edits flow through. */
+export interface CollageLayer {
+  id: string;
+  specId: string;
+  /** Center position in artboard px */
+  cx: number;
+  cy: number;
+  /** Rendered width in artboard px; height follows the plate's aspect */
+  w: number;
+  rotation: number;
+  flipX: boolean;
+  opacity: number;
+  blend: CollageBlend;
+}
+
+export interface CollageDocument {
+  size: CollageSizeId;
+  /** 'none' exports transparent; otherwise a hex paper color */
+  paper: string;
+  layers: CollageLayer[];
+}
+
+export function createDefaultCollage(): CollageDocument {
+  return { size: 'a5', paper: '#ebe7df', layers: [] };
+}
+
 export interface BoardDocument {
   v: 2;
   name: string;
   items: BoardItem[];
   activeSpecimenId: string | null;
+  /** Optional: boards saved before COLLAGE existed have none */
+  collage?: CollageDocument;
 }
 
 export interface ArchivePlateResult {
