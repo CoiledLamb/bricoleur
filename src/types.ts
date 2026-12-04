@@ -2,7 +2,10 @@ import type { BenchPaletteId } from 'brutalbench/palettes';
 
 export type WorkspaceMode = 'pinboard' | 'lab';
 
-export type PlateTreatmentMode = 'original' | 'ink-lift' | 'duotone' | 'mimeo-vec';
+export type PlateTreatmentMode = 'original' | 'ink-lift' | 'duotone' | 'mimeo-vec' | 'trace';
+
+/** 0 = sharp straight segments, 1 = smooth curves, 2 = fluid curves */
+export type TraceSmoothing = 0 | 1 | 2;
 
 export type CropAspectId = 'free' | '1:1' | '4:5' | '3:4' | '16:9';
 
@@ -43,8 +46,12 @@ export interface PlatePrepState {
   inkTone: InkToneChoice;
   mimeoGenerator: 'bitmap-dither' | 'halftone-transfer' | 'photocopy';
   mimeoSeed: string;
-  /** 0.5..2.0 dot/dither density scale */
+  /** 0.5..3.0 dot/dither density scale */
   mimeoScale: number;
+  /** TRACE curve fitting (optional: boards saved before TRACE existed lack it) */
+  traceSmooth?: TraceSmoothing;
+  /** TRACE speck cleanup: drop ink islands smaller than this many px² at export scale */
+  traceSpeck?: number;
 }
 
 export type ForageCorpus = 'ia-books' | 'wellcome' | 'wikimedia';
@@ -182,6 +189,8 @@ export function createDefaultPrep(mode: PlateTreatmentMode = 'ink-lift'): PlateP
     mimeoGenerator: 'bitmap-dither',
     mimeoSeed: 'BRIC-01',
     mimeoScale: 1.0,
+    traceSmooth: 0,
+    traceSpeck: 6,
   };
 }
 

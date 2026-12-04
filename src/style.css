@@ -1139,6 +1139,25 @@
   column-span: all;
 }
 
+.drawer-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  color: var(--ink-primary);
+  border-color: var(--accent-warn);
+  flex: 1 0 auto;
+  min-width: min(100%, 520px);
+  align-self: flex-start;
+}
+
+.drawer-error-actions {
+  display: flex;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
 .search-row {
   display: flex;
   gap: 4px;

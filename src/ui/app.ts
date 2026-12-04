@@ -73,6 +73,7 @@ import {
   PlateTreatmentMode,
   SpecimenCard,
   SwatchCard,
+  TraceSmoothing,
   WorkspaceMode,
 } from '../types';
 
@@ -727,9 +728,11 @@ export class BricoleurStudio {
               ? 'DUOTONE'
               : item.prep.mode === 'mimeo-vec'
                 ? 'MIMEO VEC'
-                : 'RAW';
+                : item.prep.mode === 'trace'
+                  ? 'TRACE'
+                  : 'RAW';
         const showAlpha =
-          item.showPrepped && (item.prep.mode === 'ink-lift' || item.prep.mode === 'mimeo-vec');
+          item.showPrepped && hasTransparentPaper(item.prep.mode);
         const alphaClass = showAlpha
           ? isHexLight(resolvePrepColors(item.prep).ink)
             ? ' checker-bg-dark'
@@ -1222,7 +1225,13 @@ export class BricoleurStudio {
       const cardsHtml = this.forageLoading
         ? `<div class="drawer-note">FORAGING ${corpusLabel} (CORS-CLEAN PUBLIC DOMAIN)...</div>`
         : this.forageError
-          ? `<div class="drawer-note">${escapeHtml(this.forageError)}</div>`
+          ? `<div class="drawer-note drawer-error">
+              <span>${escapeHtml(describeForageError(this.forageError, corpusLabel))}</span>
+              <span class="drawer-error-actions">
+                <button type="button" class="tool-btn" id="btn-forage-retry">RETRY</button>
+                <button type="button" class="tool-btn" data-dtab="curated">BROWSE CURATED</button>
+              </span>
+            </div>`
           : this.forageResults.length === 0
             ? `<div class="drawer-note">No matching plates found in ${corpusLabel}. Try another term, clear orientation filter, or click <b>SHUFFLE</b>.</div>`
             : `${this.forageResults
@@ -1450,6 +1459,10 @@ export class BricoleurStudio {
           this.renderDrawer();
         }
       });
+    });
+
+    this.proofStripEl.querySelector('#btn-forage-retry')?.addEventListener('click', () => {
+      void this.runForageSearch({ reset: true });
     });
 
     // Curated pack chips
@@ -1827,6 +1840,7 @@ export class BricoleurStudio {
                 ['ink-lift', 'INK LIFT'],
                 ['duotone', 'DUO'],
                 ['mimeo-vec', 'MIMEO'],
+                ['trace', 'TRACE'],
               ] as const
             )
               .map(
@@ -2062,7 +2076,7 @@ export class BricoleurStudio {
               </div>
               <div class="ctrl-row">
                 <div class="ctrl-label"><span>DENSITY SCALE</span><strong id="val-mscale">${p.mimeoScale.toFixed(2)}×</strong></div>
-                <input type="range" class="slider" id="rng-mscale" min="0.50" max="2.00" step="0.05" value="${p.mimeoScale}" />
+                <input type="range" class="slider" id="rng-mscale" min="0.50" max="3.00" step="0.05" value="${p.mimeoScale}" />
               </div>
               <div class="ctrl-row">
                 <div class="ctrl-label"><span>SEED</span></div>
@@ -2074,7 +2088,38 @@ export class BricoleurStudio {
               ${this.renderInkToneControl(p.inkTone)}
               ${p.inkTone === 'primary' || p.inkTone === 'spot' ? this.renderPalettePicker(p.paletteId) : ''}
             `
-            : `<div class="meta-box">Clean cropped &amp; leveled original plate. Switch to <b>INK LIFT</b> to strip paper to transparency, or <b>MIMEO</b> for pure SVG vectorization.</div>`;
+            : p.mode === 'trace'
+              ? `
+                <div class="ctrl-row">
+                  <div class="ctrl-label"><span>INK THRESHOLD</span><strong id="val-thresh">${Math.round(p.threshold * 100)}%</strong></div>
+                  <input type="range" class="slider" id="rng-thresh" min="0.08" max="0.95" step="0.01" value="${p.threshold}" />
+                </div>
+                <div class="ctrl-row">
+                  <div class="ctrl-label"><span>CURVES</span></div>
+                  <div class="seg-row">
+                    ${(
+                      [
+                        [0, 'SHARP'],
+                        [1, 'SMOOTH'],
+                        [2, 'FLUID'],
+                      ] as const
+                    )
+                      .map(
+                        ([v, lbl]) =>
+                          `<button type="button" class="seg-btn${(p.traceSmooth ?? 0) === v ? ' active' : ''}" data-tsmooth="${v}">${lbl}</button>`
+                      )
+                      .join('')}
+                  </div>
+                </div>
+                <div class="ctrl-row">
+                  <div class="ctrl-label"><span>SPECK CLEANUP</span><strong id="val-tspeck">${Math.round(p.traceSpeck ?? 6)} PX²</strong></div>
+                  <input type="range" class="slider" id="rng-tspeck" min="0" max="80" step="1" value="${p.traceSpeck ?? 6}" />
+                </div>
+                ${this.renderInkToneControl(p.inkTone)}
+                ${p.inkTone === 'primary' || p.inkTone === 'spot' ? this.renderPalettePicker(p.paletteId) : ''}
+                <div class="meta-box">Filled vector paths traced from the plate. <b>.SVG</b> scales, recolors and cuts cleanly; <b>.PNG</b> renders sharp at any size.</div>
+              `
+              : `<div class="meta-box">Clean cropped &amp; leveled original plate. <b>INK LIFT</b> strips the paper to transparency, <b>TRACE</b> turns the ink into real vector paths, <b>MIMEO</b> re-screens it as 1-bit / halftone.</div>`;
 
     this.inspectorEl.innerHTML = `
       <div class="section${this.openSections.sec1 ? '' : ' collapsed'}">
@@ -2138,7 +2183,7 @@ export class BricoleurStudio {
       <div class="section${this.openSections.sec3 ? '' : ' collapsed'}">
         <div class="section-head" data-toggle-sec="sec3">
           <div class="section-head-left">
-            <span class="section-title">03 INK LIFT &amp; TREATMENT</span>
+            <span class="section-title">03 TREATMENT</span>
             <span class="section-badge">${p.mode.toUpperCase()}</span>
           </div>
         </div>
@@ -2150,6 +2195,7 @@ export class BricoleurStudio {
                 ['ink-lift', 'INK LIFT'],
                 ['duotone', 'DUO'],
                 ['mimeo-vec', 'MIMEO'],
+                ['trace', 'TRACE'],
               ] as const
             )
               .map(
@@ -2345,6 +2391,19 @@ export class BricoleurStudio {
       p.softness = v;
       commit(false);
     }, (v) => `${Math.round(v * 100)}%`);
+
+    this.inspectorEl.querySelectorAll<HTMLButtonElement>('[data-tsmooth]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        p.traceSmooth = Number(btn.dataset.tsmooth) as TraceSmoothing;
+        this.renderInspector();
+        commit(false);
+      });
+    });
+
+    this.bindSlider('#rng-tspeck', '#val-tspeck', (v) => {
+      p.traceSpeck = v;
+      commit(false);
+    }, (v) => `${Math.round(v)} PX²`);
 
     this.inspectorEl.querySelectorAll<HTMLButtonElement>('[data-inktone]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -2914,7 +2973,7 @@ export class BricoleurStudio {
           width: payload.width,
           height: payload.height,
           paletteId: spec.prep.paletteId,
-          hasAlpha: spec.prep.mode === 'ink-lift' || spec.prep.mode === 'mimeo-vec',
+          hasAlpha: hasTransparentPaper(spec.prep.mode),
         },
         { openTab }
       );
@@ -3016,6 +3075,22 @@ export class BricoleurStudio {
 }
 
 type PlatePrepStateMimeoGen = 'bitmap-dither' | 'halftone-transfer' | 'photocopy';
+
+/** Turns raw fetch failures into something a person can act on. */
+function describeForageError(raw: string, corpusLabel: string): string {
+  if (/failed to fetch|networkerror|load failed|network request failed/i.test(raw)) {
+    return `Couldn't reach ${corpusLabel}. You may be offline, or the archive is down or blocking requests right now.`;
+  }
+  if (/\b(429|rate)/i.test(raw)) {
+    return `${corpusLabel} is rate limiting searches. Wait a minute, then retry.`;
+  }
+  return `${corpusLabel} search failed: ${raw}`;
+}
+
+/** Treatments whose output drops the paper to transparency. */
+function hasTransparentPaper(mode: PlateTreatmentMode): boolean {
+  return mode === 'ink-lift' || mode === 'mimeo-vec' || mode === 'trace';
+}
 
 function isHexLight(hex: string): boolean {
   const clean = hex.replace('#', '');
