@@ -5,6 +5,7 @@ import {
   CustomDensityMap,
   DEFAULT_COMPOSITOR,
   DEFAULT_DISTORTION,
+  extractFilledContours,
   generateCompositeDoc,
   GENERATOR_MAP,
   getDefaultParams,
@@ -474,11 +475,11 @@ export function buildMimeoVectorPlateSvg(
   if (genId === 'bitmap-dither') {
     params.surface = 'exposure-only';
     params.algorithm = 'atkinson';
-    params.pixelSize = Math.max(3, Math.min(12, Math.round(5 / Math.max(0.5, prep.mimeoScale))));
+    params.pixelSize = Math.max(2, Math.min(12, Math.round(5 / Math.max(0.5, prep.mimeoScale))));
     params.contrast = 1.35;
   } else if (genId === 'halftone-transfer') {
     params.subStyle = 'newsprint';
-    params.cellSize = Math.max(6, Math.min(20, Math.round(10 / Math.max(0.5, prep.mimeoScale))));
+    params.cellSize = Math.max(4, Math.min(20, Math.round(10 / Math.max(0.5, prep.mimeoScale))));
     params.wear = 16;
   }
 
@@ -519,6 +520,113 @@ export function buildMimeoVectorPlateSvg(
   return { svg, width: outW, height: outH };
 }
 
+/**
+ * TRACE: true vector engraving. Runs marching squares over the leveled ink density of the
+ * crop at full resolution and fits closed, filled bezier paths (even-odd, so counters and
+ * hatching gaps stay open). Unlike INK LIFT's raster alpha, the result scales, recolors and
+ * cuts like a hand-traced plate.
+ */
+export function buildTracedPlateSvg(
+  img: HTMLImageElement,
+  prep: PlatePrepState,
+  label: string,
+  maxDim = 1600
+): { svg: string; width: number; height: number; pathCount: number } {
+  const base = buildCroppedBaseCanvas(img, prep, maxDim);
+
+  // Supersample so curve fitting tolerances stay well under the width of a 1px engraved line
+  const up = Math.max(1, Math.min(3, Math.floor(2400 / Math.max(base.width, base.height)) || 1));
+  const w = base.width * up;
+  const h = base.height * up;
+  const work = document.createElement('canvas');
+  work.width = w;
+  work.height = h;
+  const ctx = work.getContext('2d', { willReadFrequently: true });
+  if (!ctx) throw new Error('Canvas 2D unavailable');
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(base, 0, 0, w, h);
+
+  const raw = ctx.getImageData(0, 0, w, h).data;
+  const count = w * h;
+  let luma = new Float32Array(count);
+  for (let i = 0; i < count; i++) {
+    const o = i * 4;
+    const a = raw[o + 3] / 255;
+    let l = (0.299 * raw[o] + 0.587 * raw[o + 1] + 0.114 * raw[o + 2]) / 255;
+    l = l * a + (1 - a);
+    l = applyLevels(l, prep.blackPoint, prep.whitePoint, prep.gamma);
+    if (prep.invert) l = 1 - l;
+    luma[i] = l;
+  }
+  if (prep.despeckle) luma = despeckleLuma(luma, w, h);
+
+  // Ink density: anything darker than the knockout threshold is filled
+  const field = new Float32Array(count);
+  for (let i = 0; i < count; i++) field[i] = 1 - luma[i];
+  // Match INK LIFT's 50% alpha point so TRACE outlines exactly what the ink-lift preview shows
+  const soft = Math.max(0.01, Math.min(0.45, prep.softness));
+  const iso = 1 - clamp01(prep.threshold - soft * 0.325);
+
+  // Speck cleanup happens on the raster, on ink islands only, so the paper showing
+  // between hatching lines (small holes) is never filled in. Area is specified at a
+  // 1600px reference so previews and exports drop the same specks.
+  const ref = 1600 / Math.max(w, h);
+  const minPx = Math.round((prep.traceSpeck ?? 6) / (ref * ref));
+  if (minPx > 0) removeSmallInkIslands(field, w, h, iso, minPx);
+
+  const smooth = prep.traceSmooth ?? 0;
+  const { paths } = extractFilledContours(field, w, h, w, h, iso, {
+    simplifyTolerance: smooth === 0 ? 0.5 : 0.8,
+    smoothPasses: smooth,
+    minArea: 0,
+  });
+
+  const ink = resolvePrepColors(prep).ink;
+  const d = paths.join(' ');
+  const title = label.replace(/[<>&"]/g, '');
+  const svg =
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${w} ${h}" width="${base.width}" height="${base.height}">` +
+    `<title>${title} // BRICOLEUR TRACE</title>` +
+    (d ? `<path fill="${ink}" fill-rule="evenodd" d="${d}"/>` : '') +
+    `</svg>`;
+  return { svg, width: base.width, height: base.height, pathCount: paths.length };
+}
+
+/** 4-connected flood fill that clears ink islands smaller than `minPx` pixels. */
+function removeSmallInkIslands(
+  field: Float32Array,
+  w: number,
+  h: number,
+  iso: number,
+  minPx: number
+): void {
+  const seen = new Uint8Array(w * h);
+  const stack = new Int32Array(w * h);
+  const members: number[] = [];
+  for (let start = 0; start < w * h; start++) {
+    if (seen[start] || field[start] <= iso) continue;
+    let top = 0;
+    stack[top++] = start;
+    seen[start] = 1;
+    members.length = 0;
+    while (top > 0) {
+      const i = stack[--top];
+      if (members.length <= minPx) members.push(i);
+      const x = i % w;
+      const nbrs = [x > 0 ? i - 1 : -1, x < w - 1 ? i + 1 : -1, i - w, i + w];
+      for (const n of nbrs) {
+        if (n < 0 || n >= w * h || seen[n] || field[n] <= iso) continue;
+        seen[n] = 1;
+        stack[top++] = n;
+      }
+    }
+    if (members.length < minPx) {
+      for (const i of members) field[i] = 0;
+    }
+  }
+}
+
 function makePrepCacheKey(src: string, prep: PlatePrepState, maxDim: number): string {
   return [
     src,
@@ -545,6 +653,8 @@ function makePrepCacheKey(src: string, prep: PlatePrepState, maxDim: number): st
     prep.mimeoGenerator,
     prep.mimeoSeed,
     prep.mimeoScale.toFixed(2),
+    prep.traceSmooth ?? 0,
+    prep.traceSpeck ?? 6,
     maxDim,
   ].join('|');
 }
@@ -563,7 +673,16 @@ export function renderPreparedPlatePreview(
   if (cached) return cached;
 
   let res: PreparedPlateResult;
-  if (prep.mode === 'mimeo-vec') {
+  if (prep.mode === 'trace') {
+    const vec = buildTracedPlateSvg(img, prep, label, maxDim);
+    res = {
+      kind: 'svg',
+      dataUrl: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(vec.svg)}`,
+      svgText: vec.svg,
+      width: vec.width,
+      height: vec.height,
+    };
+  } else if (prep.mode === 'mimeo-vec') {
     const vec = buildMimeoVectorPlateSvg(img, prep, label, Math.min(maxDim, 880));
     const encoded = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(vec.svg)}`;
     res = {
@@ -598,6 +717,31 @@ export async function exportPreparedPlatePayload(
 ): Promise<ExportedPlatePayload> {
   const scale = opts?.scale ?? 2;
   const maxDim = Math.round(900 * scale);
+
+  if (prep.mode === 'trace') {
+    const vec = buildTracedPlateSvg(img, prep, label, Math.max(1600, maxDim));
+    if (opts?.forceFormat !== 'png') {
+      const blob = new Blob([vec.svg], { type: 'image/svg+xml;charset=utf-8' });
+      return {
+        blob,
+        mimeType: 'image/svg+xml;charset=utf-8',
+        ext: 'svg',
+        svgText: vec.svg,
+        width: vec.width,
+        height: vec.height,
+      };
+    }
+    const svgImg = await loadSvgTextToImage(vec.svg);
+    const k = maxDim / Math.max(vec.width, vec.height);
+    const c = document.createElement('canvas');
+    c.width = Math.max(1, Math.round(vec.width * k));
+    c.height = Math.max(1, Math.round(vec.height * k));
+    const ctx = c.getContext('2d');
+    if (!ctx) throw new Error('Canvas unavailable');
+    ctx.drawImage(svgImg, 0, 0, c.width, c.height);
+    const blob = await canvasToPngBlob(c);
+    return { blob, mimeType: 'image/png', ext: 'png', width: c.width, height: c.height };
+  }
 
   if (prep.mode === 'mimeo-vec' && opts?.forceFormat !== 'png') {
     const vec = buildMimeoVectorPlateSvg(img, prep, label, 1000);

@@ -1139,6 +1139,25 @@
   column-span: all;
 }
 
+.drawer-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  color: var(--ink-primary);
+  border-color: var(--accent-warn);
+  flex: 1 0 auto;
+  min-width: min(100%, 520px);
+  align-self: flex-start;
+}
+
+.drawer-error-actions {
+  display: flex;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
 .search-row {
   display: flex;
   gap: 4px;
@@ -1473,4 +1492,193 @@
   color: var(--ink-muted);
   font-size: 10px;
   line-height: 1.5;
+}
+
+/* ==================== COLLAGE ==================== */
+
+.stage-surface.mode-collage {
+  display: block;
+}
+
+.collage-board {
+  position: relative;
+  isolation: isolate;
+  box-shadow: var(--frame-shadow);
+}
+
+/* Anything past the artboard edge stays reachable (handles, bleed) but reads as cropped */
+.collage-board::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 50;
+  pointer-events: none;
+  box-shadow: 0 0 0 100000px color-mix(in srgb, var(--bg-stage) 78%, transparent);
+  outline: 1px solid var(--border-bright);
+}
+
+.collage-layer {
+  position: absolute;
+  touch-action: none;
+  cursor: move;
+  outline: 1px solid transparent;
+  outline-offset: 0;
+}
+
+.collage-layer img {
+  display: block;
+  width: 100%;
+  height: auto;
+  pointer-events: none;
+  user-select: none;
+}
+
+.collage-layer:hover {
+  outline-color: color-mix(in srgb, var(--accent-signal) 55%, transparent);
+}
+
+.collage-layer.selected {
+  outline: calc(2px * var(--inv-zoom, 1)) solid var(--accent-signal);
+}
+
+.collage-layer.broken {
+  min-height: 80px;
+  background: repeating-linear-gradient(45deg, transparent 0 8px, var(--accent-warn) 8px 10px);
+}
+
+.cl-handle {
+  --hs: calc(16px * var(--inv-zoom, 1));
+  display: none;
+  position: absolute;
+  width: var(--hs);
+  height: var(--hs);
+  border: calc(2px * var(--inv-zoom, 1)) solid var(--accent-signal);
+  background: var(--bg-panel);
+}
+
+.collage-layer.selected .cl-handle {
+  display: block;
+}
+
+.cl-resize {
+  right: calc(var(--hs) / -2);
+  bottom: calc(var(--hs) / -2);
+  cursor: nwse-resize;
+}
+
+.cl-rotate {
+  left: 50%;
+  top: calc(var(--hs) * -2.2);
+  margin-left: calc(var(--hs) / -2);
+  border-radius: 50%;
+  cursor: grab;
+}
+
+.cl-rotate::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 100%;
+  width: calc(2px * var(--inv-zoom, 1));
+  margin-left: calc(-1px * var(--inv-zoom, 1));
+  height: calc(var(--hs) * 1.2);
+  background: var(--accent-signal);
+}
+
+.collage-empty {
+  position: absolute;
+  inset: 50% auto auto 50%;
+  transform: translate(-50%, -50%);
+  padding: 28px 34px;
+  max-width: 460px;
+  border: 1px dashed var(--border-bright);
+  background: var(--bg-panel);
+  color: var(--ink-secondary);
+  text-align: center;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.collage-empty strong {
+  display: block;
+  color: var(--ink-primary);
+  margin-bottom: 6px;
+  letter-spacing: 0.1em;
+}
+
+.chip-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border: 1px solid var(--border-hard);
+}
+
+.chip-grid .seg-btn {
+  border-bottom: 1px solid var(--border-hard);
+}
+
+.chip-grid .seg-btn:nth-child(3n) {
+  border-right: none;
+}
+
+.paper-chip {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+}
+
+.paper-chip i {
+  width: 9px;
+  height: 9px;
+  border: 1px solid var(--border-bright);
+}
+
+.collage-plate-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.collage-plate-pick {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 4px;
+  border: 1px solid var(--border-hard);
+  background: var(--bg-app);
+  color: var(--ink-secondary);
+  font-family: var(--font-mono);
+  font-size: 8px;
+  letter-spacing: 0.06em;
+  cursor: pointer;
+  text-align: left;
+}
+
+.collage-plate-pick:hover {
+  border-color: var(--accent-signal);
+  color: var(--ink-primary);
+}
+
+.collage-plate-pick.used {
+  border-color: var(--border-bright);
+}
+
+.collage-plate-pick img {
+  width: 100%;
+  aspect-ratio: 1;
+  object-fit: contain;
+  background: var(--bg-elevated);
+}
+
+.collage-plate-pick span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.collage-credits {
+  max-height: 140px;
+  overflow: auto;
+  font-size: 9px;
 }
