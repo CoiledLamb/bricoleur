@@ -1860,7 +1860,7 @@ export class BricoleurStudio {
       sec1Html = `
         <div class="ctrl-row">
           <div class="ctrl-label"><span>SPECIMEN LABEL</span><strong>${sel.naturalW}×${sel.naturalH}</strong></div>
-          <input type="text" class="field-input" id="inp-item-label" value="${escapeAttr(sel.label)}" />
+          <input type="text" class="field-input" id="inp-item-label" aria-label="Specimen label" value="${escapeAttr(sel.label)}" />
         </div>
         <div class="meta-box">${srcLine} · <a href="#" id="btn-copy-credit">COPY CREDIT</a></div>
         <div class="ctrl-row">
@@ -1884,7 +1884,7 @@ export class BricoleurStudio {
       sec1Html = `
         <div class="ctrl-row">
           <div class="ctrl-label"><span>NOTE TITLE</span></div>
-          <input type="text" class="field-input" id="inp-item-label" value="${escapeAttr(sel.label)}" />
+          <input type="text" class="field-input" id="inp-item-label" aria-label="Note title" value="${escapeAttr(sel.label)}" />
         </div>
         <div class="ctrl-row">
           <div class="ctrl-label"><span>BODY</span></div>
@@ -1907,7 +1907,7 @@ export class BricoleurStudio {
       sec1Html = `
         <div class="ctrl-row">
           <div class="ctrl-label"><span>SWATCH LABEL</span></div>
-          <input type="text" class="field-input" id="inp-item-label" value="${escapeAttr(sel.label)}" />
+          <input type="text" class="field-input" id="inp-item-label" aria-label="Swatch name" value="${escapeAttr(sel.label)}" />
         </div>
         <div class="meta-box">${sel.colors.join(' · ')}</div>
         <button type="button" class="full-btn signal" id="ins-pub-palette">PUBLISH TO SUITE PALETTES ★</button>
@@ -2961,23 +2961,58 @@ export class BricoleurStudio {
   }
 
   private removeBoardItem(id: string): void {
+    const index = this.doc.items.findIndex((it) => it.id === id);
+    if (index < 0) return;
+    const removed = this.doc.items[index];
+    const wasSelected = this.selectedId === id;
+    const wasActive = this.doc.activeSpecimenId === id;
+    const collage = this.doc.collage;
+    const removedLayers = collage
+      ? collage.layers.map((l, i) => ({ l, i })).filter(({ l }) => l.specId === id)
+      : [];
+
     this.doc.items = this.doc.items.filter((it) => it.id !== id);
-    if (this.doc.collage) {
-      this.doc.collage.layers = this.doc.collage.layers.filter((l) => l.specId !== id);
+    if (collage) {
+      collage.layers = collage.layers.filter((l) => l.specId !== id);
     }
-    if (this.selectedId === id) {
+    if (wasSelected) {
       this.selectedId = this.doc.items[0]?.id ?? null;
     }
-    if (this.doc.activeSpecimenId === id) {
+    if (wasActive) {
       this.doc.activeSpecimenId =
         this.doc.items.find((it) => it.kind === 'specimen')?.id ?? null;
     }
-    void pruneUnusedBlobs(this.doc);
     this.schedulePersist();
     this.renderInspector();
     this.renderToolbar();
     void this.renderStage();
     this.updateHud();
+
+    let restored = false;
+    const UNDO_MS = 8000;
+    showBenchToast(`DELETED "${removed.label}"`, {
+      actionLabel: 'UNDO',
+      durationMs: UNDO_MS,
+      onAction: () => {
+        if (restored || this.doc.items.some((it) => it.id === id)) return;
+        restored = true;
+        this.doc.items.splice(Math.min(index, this.doc.items.length), 0, removed);
+        if (removedLayers.length > 0) {
+          const layers = this.collage.layers;
+          for (const { l, i } of removedLayers) layers.splice(Math.min(i, layers.length), 0, l);
+        }
+        if (wasActive) this.doc.activeSpecimenId = id;
+        this.selectedId = id;
+        this.schedulePersist();
+        this.renderAll();
+        showBenchToast(`RESTORED "${removed.label}"`, { tone: 'signal' });
+      },
+    });
+
+    // Uploaded images live in IndexedDB; only drop the blob once UNDO can no longer bring it back
+    window.setTimeout(() => {
+      if (!restored) void pruneUnusedBlobs(this.doc);
+    }, UNDO_MS + 500);
   }
 
   private autoTidyBoard(): void {
