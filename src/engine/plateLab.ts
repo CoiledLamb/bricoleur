@@ -1,4 +1,4 @@
-import { getBenchPalette } from 'brutalbench/palettes';
+import { type BenchPaletteSpec, getBenchPalette, toBenchPaletteSpec } from 'brutalbench/palettes';
 import {
   buildSvgString,
   clamp01,
@@ -77,8 +77,13 @@ function smoothstep(edge0: number, edge1: number, x: number): number {
   return t * t * (3 - 2 * t);
 }
 
+/** The prep's palette: its inline copy when it has one, else the library / bus palette by id. */
+export function resolvePrepPalette(prep: PlatePrepState): BenchPaletteSpec {
+  return prep.palette ? toBenchPaletteSpec({ ...prep.palette, id: prep.paletteId }) : getBenchPalette(prep.paletteId);
+}
+
 export function resolvePrepColors(prep: PlatePrepState): ResolvedPrepColors {
-  const pal = getBenchPalette(prep.paletteId);
+  const pal = resolvePrepPalette(prep);
   const rawPaper = pal.bg ?? '#EBE7DF';
   const rawPrimary = pal.tones[0];
   const rawSpot = pal.spotInk ?? pal.tones[1];
@@ -534,6 +539,7 @@ function makePrepCacheKey(src: string, prep: PlatePrepState, maxDim: number): st
     prep.threshold.toFixed(2),
     prep.softness.toFixed(2),
     prep.paletteId,
+    prep.palette ? JSON.stringify(prep.palette) : '',
     prep.invertPalette ? 1 : 0,
     prep.inkTone,
     prep.mimeoGenerator,
